@@ -80,3 +80,35 @@ after 5 idle minutes.
 - Not on Silo (listed in `capabilities.silo.unsupported`): split audio, backend subtitle
   extraction (`/library/streams` replaces it), OpenSubtitles upload, poster changes,
   collection edits, Plex Home users.
+
+## HolyArrs: requests credited to the person
+
+With HolyArrs as the request backend (`REQUESTS_BACKEND=holyarrs`), each person's asks are
+made with a HolyArrs session of their own, so HolyArrs shows who asked. Whenever that is
+not possible the ask is made with the owner key, so requests always work.
+
+- **Silo users:** `/silo/auth/login` signs them in to HolyArrs with the same name and
+  password (HolyArrs' "Sign in with Silo"). The password is not kept, so when that session
+  ends their asks use the owner key until they next sign in in the app. One Silo account is
+  one HolyArrs person; link an existing person's Silo account in HolyArrs (user card,
+  media link) so the sign-in lands on them instead of making a new member.
+- **Plex users:** through HolyArrs' trusted-proxy sign-in, only with
+  `HOLYARRS_FORWARD_AUTH=on` here. The backend calls `POST /api/v1/auth/forward/login` with
+  `Remote-User: plex:<Plex account id>` and `Remote-Name: <Plex username>`. HolyArrs matches
+  that name only to a person who has a trusted-proxy link for it, or makes a new member when
+  joining is on. It does not match people by their Plex link.
+
+HolyArrs settings for trusted-proxy sign-in (environment only; the HolyArrs container must
+be recreated):
+
+| Variable | Value |
+|---|---|
+| `HOLYARRS_FORWARD_AUTH_ENABLED` | `true` |
+| `HOLYARRS_FORWARD_AUTH_ISSUER` | a stable https name for this backend, e.g. `https://watch2.benja.fun/poptonium` (a new value counts as a new source) |
+| `HOLYARRS_FORWARD_AUTH_TRUSTED_PEERS` | this backend container's own address only, e.g. `172.21.0.250/32`. Never a network: every container on it could then sign in as anyone |
+| `HOLYARRS_FORWARD_AUTH_ALLOW_JOIN` | `true` makes a new member per Plex person on first ask; `false` refuses anyone without a trusted-proxy link (their asks use the owner key) |
+
+The header names (`Remote-User`, `Remote-Name`) are fixed. HolyArrs checks the direct peer,
+so `HOLYARRS_URL` here must reach HolyArrs directly on the Docker network
+(`http://holyarrs:6262`), not through a published port or a proxy. Never register HolyArrs
+as a Poptonium plugin: the plugin proxy forwards the caller's headers.

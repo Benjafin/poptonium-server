@@ -29,10 +29,9 @@ async def _ha(monkeypatch, silo_on):
         await db.commit()
     finally:
         await db.close()
-    monkeypatch.setattr(hp.asyncio, "sleep", _no_sleep)
 
     async def plex_identity(token):
-        return {"plex_id": 4242, "email": "p@example.com"} if token == "plex-tok" else None
+        return {"plex_id": 4242, "email": "p@example.com", "username": "pat,x"} if token == "plex-tok" else None
     monkeypatch.setattr("app.client_auth.resolve_caller_identity", plex_identity)
 
 
@@ -115,74 +114,57 @@ async def test_silo_sign_in_refused_or_unreachable():
     assert await hp.person_for(TOKEN) is None
 
 
-# ---------- Plex ----------
+# ---------- Plex (trusted-proxy sign-in) ----------
 
-def _plex_start():
-    return respx.post(f"{HA}/auth/plex/start").mock(return_value=httpx.Response(200, json={
-        "id": 99, "auth_url": "https://app.plex.tv/auth#?clientID=ha-client&code=ABCD&context%5Bdevice%5D%5Bproduct%5D=HolyArrs"},
-        headers={"set-cookie": "holyarrs_plex_99=pinsecret; Path=/"}))
+def _forward(status=200, **kw):
+    if status == 200:
+        resp = httpx.Response(200, json={"name": "pat", "csrf": "csrf-1"}, headers=OK_SESSION)
+    else:
+        resp = httpx.Response(status, json={"error": "this identity is not allowed to sign in"})
+    return respx.post(f"{HA}/auth/forward/login").mock(return_value=resp, **kw)
+
+
+async def test_plex_needs_the_switch():
+    assert not hp.forward_enabled()
+    assert await hp.plex_session(1, "pat") is None
+    assert await hp.person_for("plex-tok") is None
 
 
 @respx.mock
-async def test_plex_pin_link_then_ask_as_them():
-    _plex_start()
-    link = respx.put(hp.PLEX_LINK_URL).mock(return_value=httpx.Response(204))
-    finish = respx.post(f"{HA}/auth/plex/finish").mock(side_effect=[
-        httpx.Response(202, json={"waiting": True}),
-        httpx.Response(200, json={"name": "pat", "csrf": "csrf-1"}, headers=OK_SESSION)])
+async def test_plex_proxy_sign_in_then_ask_as_them(monkeypatch):
+    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
+    login = _forward()
     person = _person_ask()
+    owner = _owner_ask()
     r = await _request("plex-tok")
-    assert r.json()["detail"]["by"] == "person"
-    req = link.calls[0].request
-    assert req.headers["X-Plex-Token"] == "plex-tok" and req.headers["X-Plex-Client-Identifier"] == "ha-client"
-    assert req.content == b"code=ABCD"
-    assert finish.calls[0].request.headers["Cookie"] == "holyarrs_plex_99=pinsecret"
-    assert json.loads(finish.calls[1].request.content) == {"id": 99}
+    assert r.json()["detail"]["by"] == "person" and not owner.called
+    sent = login.calls[0].request.headers
+    assert sent["Remote-User"] == "plex:4242" and sent["Remote-Name"] == "patx"  # commas are refused by HolyArrs
     assert person.calls[0].request.headers["Cookie"] == "holyarrs_session=sess-1"
-    # The session is kept: the next ask skips the PIN.
     await _request("plex-tok")
-    assert link.call_count == 1
+    assert login.call_count == 1  # the session is kept
 
 
 @respx.mock
-async def test_plex_server_scoped_token_falls_back_and_waits():
-    start = _plex_start()
-    respx.put(hp.PLEX_LINK_URL).mock(return_value=httpx.Response(401))
+async def test_plex_proxy_refused_falls_back_and_waits(monkeypatch):
+    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
+    login = _forward(status=403)
     owner = _owner_ask()
-    r = await _request("plex-tok")
-    assert r.json()["detail"]["by"] == "owner" and owner.called
-    await _request("plex-tok")
-    assert start.call_count == 1  # not retried within the hour
+    assert (await _request("plex-tok")).json()["detail"]["by"] == "owner"
+    assert (await _request("plex-tok")).json()["detail"]["by"] == "owner"
+    assert login.call_count == 1 and owner.call_count == 2  # not retried within the hour
     assert (await hp._get("plex:4242"))["failed_until"] > 0
+    login.mock(side_effect=httpx.ConnectError("x"))
+    assert await hp.plex_session(4242, None, force=True) is None
+    assert (await _request("other-tok")).json()["detail"]["by"] == "owner"  # no Plex identity
 
 
 @respx.mock
-async def test_plex_flow_failures_fall_back():
-    owner = _owner_ask()
-    route = respx.post(f"{HA}/auth/plex/start")
-    route.mock(return_value=httpx.Response(404, json={"error": "off"}))
-    assert await hp.plex_session(1, "plex-tok") is None
-    route.mock(return_value=httpx.Response(200, json={"id": 5, "auth_url": "https://app.plex.tv/auth#?nothing=1"}))
-    assert await hp.plex_session(2, "plex-tok") is None
-    _plex_start()
-    respx.put(hp.PLEX_LINK_URL).mock(return_value=httpx.Response(204))
-    respx.post(f"{HA}/auth/plex/finish").mock(return_value=httpx.Response(403, json={"error": "not allowed"}))
-    assert await hp.plex_session(3, "plex-tok") is None
-    respx.post(f"{HA}/auth/plex/start").mock(side_effect=httpx.ConnectError("x"))
-    assert await hp.plex_session(4, "plex-tok", force=True) is None
-    # An unknown caller (no Plex identity) asks with the owner key.
-    r = await _request("other-tok")
-    assert r.json()["detail"]["by"] == "owner" and owner.called
-
-
-@respx.mock
-async def test_plex_session_ended_relinks_once():
+async def test_plex_session_ended_signs_in_again(monkeypatch):
+    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
     await hp._put("plex:4242", {"holyarrs_session": "old"}, "csrf-old")
     respx.post(f"{HA}/asks", headers={"X-CSRF-Token": "csrf-old"}).mock(return_value=httpx.Response(401))
-    _plex_start()
-    respx.put(hp.PLEX_LINK_URL).mock(return_value=httpx.Response(204))
-    respx.post(f"{HA}/auth/plex/finish").mock(return_value=httpx.Response(
-        200, json={"name": "pat", "csrf": "csrf-1"}, headers=OK_SESSION))
+    _forward()
     person = _person_ask()
     r = await _request("plex-tok")
     assert r.json()["detail"]["by"] == "person" and person.called
@@ -190,6 +172,7 @@ async def test_plex_session_ended_relinks_once():
 
 @respx.mock
 async def test_person_ask_errors_use_the_owner_key(monkeypatch):
+    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
     await hp._put("plex:4242", {"holyarrs_session": "s"}, "csrf-1")
     route = _person_ask(status=422)
     owner = _owner_ask()

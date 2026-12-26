@@ -118,7 +118,7 @@ async def plex_user_identity(token: str) -> Optional[dict]:
     """Resolve the caller's plex.tv identity — the numeric Plex account id and
     email — used to map them to their Overseerr account (Overseerr keys users on
     ``plexId``/email). Only a real account token resolves. Cached briefly per
-    token. Returns ``{"plex_id": int|None, "email": str|None}`` or None."""
+    token. Returns ``{"plex_id": int|None, "email": str|None, "username": str|None}`` or None."""
     if not token:
         return None
     key = _digest(token)
@@ -147,6 +147,7 @@ async def plex_user_identity(token: str) -> Optional[dict]:
     identity = {
         "plex_id": data.get("id"),
         "email": (data.get("email") or "").strip().lower() or None,
+        "username": data.get("username") or data.get("title") or None,
     }
     if len(_identity_cache) > _CACHE_MAX:
         _identity_cache.clear()
@@ -201,7 +202,8 @@ async def _plex_shared_identity_map() -> dict[str, dict]:
                     except (TypeError, ValueError):
                         continue
                     email = (_shared_attr(tag, "email") or "").strip().lower() or None
-                    by_digest[_digest(access)] = {"plex_id": plex_id, "email": email}
+                    by_digest[_digest(access)] = {"plex_id": plex_id, "email": email,
+                                                  "username": _shared_attr(tag, "username") or None}
             else:
                 log.error("Plex shared_servers list failed: %s", resp.status_code)
     except Exception as e:

@@ -8,29 +8,29 @@ their own and make their asks with it:
   them in to HolyArrs (``POST /api/v1/auth/media-server/silo``). Without the password
   that cannot be repeated later; when the session ends we fall back to the owner key
   until their next app sign-in.
-* Plex users: we start a HolyArrs Plex PIN, approve it on plex.tv with the caller's
-  own Plex token (``PUT /api/v2/pins/link``), then finish it. A server-scoped token
-  (what the apps send for shared users) cannot approve a PIN; those asks use the
-  owner key and the reason is logged.
+* Plex users (only with ``HOLYARRS_FORWARD_AUTH`` on): we sign them in through
+  HolyArrs' trusted-proxy sign-in (``POST /api/v1/auth/forward/login``), naming
+  them in ``Remote-User`` (``plex:<Plex account id>``, stable across renames) and
+  ``Remote-Name`` (their Plex username). HolyArrs must trust this container's own
+  address as a forward-auth peer; see docs/silo-gateway.md for the exact settings.
+  HolyArrs matches that name only to a person with a trusted-proxy link, or makes a
+  new member when joining is on; it does not match by Plex link.
 
 Every failure falls back to the owner key, so asking always works. Sessions live in
 SQLite (``holyarrs_people``), keyed by person: ``silo:<user id>`` or ``plex:<plex id>``.
 """
 
-import asyncio
 import json
+import re
 import time
 from typing import Optional
-from urllib.parse import parse_qs, urlsplit
 
 from .config import log, settings
 from .db import get_db
 from .http_client import http_client
 
-PLEX_LINK_URL = "https://plex.tv/api/v2/pins/link"
-# After a failed Plex link, wait this long before trying that person again.
+# After a refused sign-in, wait this long before trying that person again.
 _RETRY_AFTER = 3600
-_FINISH_TRIES = 4
 
 
 def _base() -> str:
@@ -120,62 +120,39 @@ async def sign_in_silo(user_id: str, username: str, password: str) -> bool:
     return True
 
 
-# ---------- Plex ----------
+# ---------- Plex (trusted-proxy sign-in) ----------
 
-async def _link_plex(person: str, plex_token: str) -> Optional[tuple[dict, str]]:
-    """Run the HolyArrs Plex PIN sign-in approved with the caller's token."""
-    base = _base()
-    start = await http_client().post(f"{base}/api/v1/auth/plex/start", json={}, timeout=20)
-    if start.status_code != 200:
-        log.info("HolyArrs Plex start for %s: %s %s", person, start.status_code, start.text[:200])
-        return None
-    data = start.json()
-    pin_id = data.get("id")
-    frag = urlsplit(data.get("auth_url") or "").fragment.lstrip("?")
-    q = parse_qs(frag)
-    client_id, code = (q.get("clientID") or [None])[0], (q.get("code") or [None])[0]
-    if not (pin_id and client_id and code):
-        log.info("HolyArrs Plex start for %s: no PIN in the answer", person)
-        return None
-    jar = dict(start.cookies.items())
-    link = await http_client().put(PLEX_LINK_URL, data={"code": code}, timeout=15, headers={
-        "X-Plex-Token": plex_token, "X-Plex-Client-Identifier": client_id,
-        "X-Plex-Product": "Poptonium", "Accept": "application/json"})
-    if link.status_code not in (200, 201, 204):
-        log.info("Plex would not approve the HolyArrs PIN for %s (%s): the app sent a token "
-                 "plex.tv does not accept (likely server-scoped); asks use the owner key",
-                 person, link.status_code)
-        return None
-    for attempt in range(_FINISH_TRIES):
-        fin = await http_client().post(f"{base}/api/v1/auth/plex/finish", json={"id": pin_id},
-                                       headers={"Cookie": _cookie_header(jar)}, timeout=20)
-        if fin.status_code in (202, 429) and attempt < _FINISH_TRIES - 1:
-            await asyncio.sleep(1.1)
-            continue
-        got = _session_from(fin)
-        if got is None:
-            log.info("HolyArrs Plex finish for %s: %s %s", person, fin.status_code, fin.text[:200])
-        return got
-    return None  # pragma: no cover
+def forward_enabled() -> bool:
+    return enabled() and settings.HOLYARRS_FORWARD_AUTH.strip().lower() in ("1", "on", "true", "yes")
 
 
-async def plex_session(plex_id, plex_token: str, force: bool = False) -> Optional[tuple[dict, str]]:
+async def plex_session(plex_id, username: Optional[str], force: bool = False) -> Optional[tuple[dict, str]]:
+    """The HolyArrs session of a Plex person, signing them in through the trusted
+    proxy when needed. None (owner key) when that is off or HolyArrs refuses."""
+    if not forward_enabled():
+        return None
     person = f"plex:{plex_id}"
     row = await _get(person)
     if row and row.get("cookies") and not force:
         return json.loads(row["cookies"]), row["csrf"]
     if row and row.get("failed_until", 0) > time.time() and not force:
-        return None
+        return None  # refused recently: HolyArrs counts refusals against our address
+    headers = {"Remote-User": person}
+    if username:
+        headers["Remote-Name"] = re.sub(r"[\x00-\x1f,]", "", username)[:200]
     try:
-        got = await _link_plex(person, plex_token)
+        r = await http_client().post(f"{_base()}/api/v1/auth/forward/login", headers=headers, timeout=20)
     except Exception as e:
-        log.info("HolyArrs Plex sign-in for %s failed: %s", person, e)
-        got = None
+        log.info("HolyArrs proxy sign-in for %s failed: %s (asks use the owner key)", person, e)
+        return None
+    got = _session_from(r)
     if got is None:
+        log.info("HolyArrs refused the proxy sign-in for %s: %s %s (asks use the owner key)",
+                 person, r.status_code, r.text[:200])
         await _put(person, None, None, failed_until=time.time() + _RETRY_AFTER)
         return None
     await _put(person, got[0], got[1])
-    log.info("HolyArrs: %s signed in through Plex, asks are credited to them", person)
+    log.info("HolyArrs: %s signed in through the trusted proxy, asks are credited to them", person)
     return got
 
 
@@ -195,10 +172,12 @@ async def person_for(token: Optional[str]) -> Optional[tuple[str, Optional[dict]
         if row and row.get("cookies"):
             return f"silo:{s.user_id}", json.loads(row["cookies"]), row["csrf"]
         return f"silo:{s.user_id}", None, None
+    if not forward_enabled():
+        return None
     identity = await resolve_caller_identity(token)
     if not identity or identity.get("plex_id") is None:
         return None
-    got = await plex_session(identity["plex_id"], token)
+    got = await plex_session(identity["plex_id"], identity.get("username"))
     person = f"plex:{identity['plex_id']}"
     return (person, got[0], got[1]) if got else (person, None, None)
 
@@ -229,8 +208,8 @@ async def ask(token: Optional[str], body: dict) -> Optional[dict]:
             return r.json()
         if r.status_code in (401, 403):
             await _put(person, None, None)
-            if attempt == 0 and person.startswith("plex:") and token:
-                got = await plex_session(person.split(":", 1)[1], token, force=True)
+            if attempt == 0 and person.startswith("plex:"):
+                got = await plex_session(person.split(":", 1)[1], None, force=True)
                 if got:
                     cookies, csrf = got
                     continue

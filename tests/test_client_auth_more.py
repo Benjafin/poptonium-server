@@ -150,14 +150,14 @@ async def test_resolve_caller_identity_from_shared_map():
     _mock_shared_map(shared=[{"userID": "468981220", "email": "Bram@Example.com",
                               "accessToken": "srv-tok"}])
     identity = await client_auth.resolve_caller_identity("srv-tok")
-    assert identity == {"plex_id": 468981220, "email": "bram@example.com"}
+    assert {k: identity[k] for k in ("plex_id", "email")} == {"plex_id": 468981220, "email": "bram@example.com"}
 
 
 @respx.mock
 async def test_resolve_caller_identity_owner_token():
     _mock_shared_map(owner={"id": 111, "email": "owner@x.com"})
     identity = await client_auth.resolve_caller_identity("admin-token")
-    assert identity == {"plex_id": 111, "email": "owner@x.com"}
+    assert {k: identity[k] for k in ("plex_id", "email")} == {"plex_id": 111, "email": "owner@x.com"}
 
 
 @respx.mock
