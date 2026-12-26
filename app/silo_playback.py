@@ -587,31 +587,37 @@ async def part_file(part_id: str, rest: str, request: Request):
     s = await silo.require_session(request)
     play = _latest(s.identity, file_id=part_id, delivery="original_http")
     if play is None:
-        rk = await _rating_key_for_file(s, part_id, request)
-        play = await _start(_fake_request(request, rk, part_id), s, deliveries_only="original_http")
+        play = await _start_file(request, s, part_id)
         if play.delivery != "original_http":
+            await stop_play(s, play)
             raise HTTPException(409, "Silo will not serve this file directly; use the transcoder")
     return await _bytes(request, s, play)
 
 
-def _fake_request(request: Request, rating_key: str, file_id: str) -> Request:
-    """A copy of `request` that carries Plex transcode params for a direct-play start."""
-    params = [(k, v) for k, v in request.query_params.multi_items()
-              if k.startswith("X-Plex") or k == "clientCapabilities"]
-    params += [("path", f"/library/metadata/{rating_key}"), ("directPlay", "1"), ("directStream", "0"),
-               ("session", f"direct-{file_id}-{uuid.uuid4().hex[:8]}"), ("mediaIndex", "0")]
-    scope = dict(request.scope, query_string=urlencode(params).encode())
-    return Request(scope)
-
-
-async def _rating_key_for_file(s: silo.SiloSession, file_id: str, request: Request) -> str:
-    rk = request.query_params.get("ratingKey") or gw.file_items.get(str(file_id))
-    if rk:
-        return rk
-    for p in _plays.values():
-        if p.file_id == str(file_id):
-            return p.rating_key
-    raise HTTPException(404, "Open the item first (unknown file)")
+async def _start_file(request: Request, s: silo.SiloSession, file_id: str) -> Play:
+    """An original_http session for a media file, from position 0. Needs no item:
+    Silo starts playback by file id, so this works with no prior gateway state."""
+    if not str(file_id).isdigit():
+        raise HTTPException(404, "No such file")
+    _prune()
+    body = start_body(request, s, await silo.installation_id(s), {"file_id": str(file_id)},
+                      gw.pick(s, file_id), _platform(request))
+    body["start_position"] = 0.0
+    body.pop("subtitle_track_index", None)
+    d = body["client_playback_context"]["deliveries"]
+    body["client_playback_context"]["deliveries"] = {"original_http": dict(d["original_http"], enabled=True)}
+    r = await silo.call(s, "POST", "playback/start", json_body=body, timeout=60)
+    decision = r.json()
+    if decision.get("outcome") != "playable":
+        term = decision.get("terminal") or {}
+        raise HTTPException(409, term.get("message") or "Silo will not serve this file directly")
+    key = f"direct-{file_id}-{uuid.uuid4().hex[:8]}"
+    play = Play(key, s, silo.token_from(request) or "", gw.file_items.get(str(file_id), ""),
+                file_id, decision, "")
+    _plays[key] = play
+    _ensure_reaper()
+    log.info("Silo play %s: file %s -> %s", key, file_id, play.delivery)
+    return play
 
 
 # ---------- progress ----------
@@ -733,9 +739,7 @@ async def subtitle_stream(stream: str, request: Request):
     temp = None
     play = _latest(s.identity, file_id=file_id)
     if play is None:
-        rk = await _rating_key_for_file(s, file_id, request)
-        temp = await _start(_fake_request(request, rk, file_id), s, deliveries_only="original_http")
-        play = temp
+        temp = play = await _start_file(request, s, file_id)
     try:
         entry = _sub_entry(play.plan, ordinal)
         if not entry or not entry.get("url"):

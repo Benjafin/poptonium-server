@@ -341,13 +341,11 @@ async def test_direct_play_part_key_with_range():
         206, content=b"0123", headers={"content-type": "video/x-matroska", "content-range": "bytes 0-3/100",
                                        "accept-ranges": "bytes"}))
     async with client_for(gw.router, pb.router) as ac:
-        unknown = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN})
-        await ac.get(f"/silo/library/metadata/{RK}", headers=auth())
+        # No metadata fetched first (e.g. after a gateway restart): still plays.
         r = await ac.get("/silo/library/parts/42/file.mkv", params={"download": 1, "X-Plex-Token": TOKEN},
                          headers={"Range": "bytes=0-3"})
         again = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN},
                              headers={"Range": "bytes=0-3"})
-    assert unknown.status_code == 404
     assert r.status_code == 206 and r.content == b"0123" and r.headers["content-range"] == "bytes 0-3/100"
     assert media.calls[0].request.headers["range"] == "bytes=0-3"
     assert start.call_count == 1 and again.status_code == 206  # the session is reused
@@ -359,10 +357,15 @@ async def test_direct_play_part_key_with_range():
 @respx.mock
 async def test_direct_play_refused_or_upstream_error():
     _item()
-    _start_route(plan())  # Silo insists on HLS
+    respx.post(f"{SILO}/playback/start").mock(side_effect=[
+        httpx.Response(201, json=plan()),  # Silo insists on HLS
+        httpx.Response(201, json={"outcome": "adaptation_unavailable", "terminal": {"message": "no"}})])
+    respx.delete(f"{SILO}/playback/{SID}").mock(return_value=httpx.Response(200, json={}))
     async with client_for(pb.router) as ac:
+        refused = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN})
+        bad = await ac.get("/silo/library/parts/abc/file.mkv", params={"X-Plex-Token": TOKEN})
         r = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN, "ratingKey": RK})
-    assert r.status_code == 409
+    assert r.status_code == 409 and refused.status_code == 409 and bad.status_code == 404
     pb._plays.clear()
     _start_route(plan(delivery="original_http", protocol="http_progressive", url=f"/api/v2/stream/{SID}?st=x"))
     route = respx.get(f"http://silo.test/api/v2/stream/{SID}")
@@ -467,8 +470,7 @@ async def test_subtitle_stream_from_a_temporary_session():
     srt = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/0.srt").mock(
         return_value=httpx.Response(200, text="1\n", headers={"content-type": "application/x-subrip"}))
     stop = respx.delete(f"{SILO}/playback/{SID}").mock(return_value=httpx.Response(200, json={}))
-    gw.file_items["42"] = RK
-    async with client_for(pb.router) as ac:
+    async with client_for(pb.router) as ac:  # no item lookup needed
         a = await ac.get("/silo/library/streams/42202", params={"format": "webvtt", "X-Plex-Token": TOKEN})
         b = await ac.get("/silo/library/streams/42200.srt", params={"encoding": "utf-8", "X-Plex-Token": TOKEN})
         burn = await ac.get("/silo/library/streams/42201", params={"X-Plex-Token": TOKEN})
