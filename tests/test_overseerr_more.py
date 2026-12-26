@@ -429,11 +429,11 @@ async def test_status_configured():
     async with _client() as ac:
         resp = await ac.get("/overseerr/status")
     assert resp.status_code == 200
-    assert resp.json() == {"configured": True}
+    assert resp.json() == {"configured": True, "backend": "overseerr"}
 
 
 async def test_status_not_configured(monkeypatch):
     monkeypatch.setitem(settings._values, "OVERSEERR_URL", "")
     async with _client() as ac:
         resp = await ac.get("/overseerr/status")
-    assert resp.json() == {"configured": False}
+    assert resp.json() == {"configured": False, "backend": "overseerr"}

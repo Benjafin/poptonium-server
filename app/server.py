@@ -35,6 +35,7 @@ from . import (
     cast_screen,
     cast_subtitles,
     opensubtitles,
+    holyarrs,
     overseerr,
     plex_proxy,
     plugins,
@@ -130,6 +131,13 @@ async def startup():
             log.error("Overseerr connection failed: %s", e)
     else:
         log.info("Overseerr not configured (OVERSEERR_URL or OVERSEERR_API_KEY missing)")
+
+    if holyarrs.configured():
+        ok, detail = await holyarrs.probe(settings.HOLYARRS_URL, settings.HOLYARRS_API_KEY)
+        log.info("HolyArrs at %s: %s%s", settings.HOLYARRS_URL, detail,
+                 " (serves in-app requests)" if holyarrs.active() else "")
+    elif holyarrs.active():
+        log.warning("REQUESTS_BACKEND=holyarrs but HOLYARRS_URL/HOLYARRS_API_KEY missing: requests are off")
 
     # Run initial fetches
     if settings.MDBLIST_API_KEY:

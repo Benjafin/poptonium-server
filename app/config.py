@@ -157,13 +157,16 @@ CONFIG_KEYS = (
     "PLEX_URL", "PLEX_TOKEN",
     "MDBLIST_API_KEY",
     "OVERSEERR_URL", "OVERSEERR_API_KEY",
+    # HolyArrs (optional): an alternative request backend. In-app requests go to
+    # it instead of Overseerr only when REQUESTS_BACKEND is "holyarrs".
+    "HOLYARRS_URL", "HOLYARRS_API_KEY", "REQUESTS_BACKEND",
     "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_USERNAME", "OPENSUBTITLES_PASSWORD",
     # Share links (optional): this service's internet address, e.g.
     # https://plex.example.com/poptonium. Without it sharing is off.
     "PUBLIC_URL",
 )
 SECRET_KEYS = frozenset({
-    "PLEX_TOKEN", "MDBLIST_API_KEY", "OVERSEERR_API_KEY",
+    "PLEX_TOKEN", "MDBLIST_API_KEY", "OVERSEERR_API_KEY", "HOLYARRS_API_KEY",
     "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_PASSWORD",
 })
 
@@ -182,7 +185,8 @@ class Settings:
 
     File-only precedence: on first boot (no file) the values are seeded once from
     the environment so an env-configured instance keeps working, then the file is
-    the sole source of truth. Consumers read attributes (``settings.PLEX_URL``), so
+    the sole source of truth (a key the file doesn't have yet is seeded from the
+    environment the same way). Consumers read attributes (``settings.PLEX_URL``), so
     an in-app edit via ``update`` propagates everywhere with no restart.
     """
 
@@ -205,6 +209,13 @@ class Settings:
             self._persist()
         else:
             self._values = {k: str(data.get(k) or "") for k in CONFIG_KEYS}
+            # Keys added after this file was written are seeded from the
+            # environment once, so a new env var works on an existing install.
+            missing = [k for k in CONFIG_KEYS if k not in data]
+            if missing:
+                for k in missing:
+                    self._values[k] = os.environ.get(k, "")
+                self._persist()
         return self
 
     def _persist(self):

@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+from . import holyarrs
 from . import scheduler as scheduler_mod
 from . import section_templates
 from .cast_subtitles import media_status
@@ -45,6 +46,13 @@ async def _probe_plex() -> Optional[bool]:
     return await plex_reachable()
 
 
+async def _probe_holyarrs() -> Optional[bool]:
+    if not holyarrs.configured():
+        return None
+    ok, _ = await holyarrs.probe(settings.HOLYARRS_URL, settings.HOLYARRS_API_KEY)
+    return ok
+
+
 async def _probe_overseerr() -> Optional[bool]:
     if not (settings.OVERSEERR_URL and settings.OVERSEERR_API_KEY):
         return None
@@ -79,8 +87,8 @@ async def admin_status():
     onboarding_dismissed = bool(await meta_get("onboarding_dismissed"))
 
     # Live health probes (concurrent, short timeout). None = not configured.
-    plex_health, overseerr_health = await asyncio.gather(
-        _probe_plex(), _probe_overseerr()
+    plex_health, overseerr_health, holyarrs_health = await asyncio.gather(
+        _probe_plex(), _probe_overseerr(), _probe_holyarrs()
     )
     plugins = await all_plugins()
 
@@ -116,6 +124,8 @@ async def admin_status():
         "jobs": jobs,
         "plugins": plugins_out,
         "overseerr": {"configured": bool(settings.OVERSEERR_URL and settings.OVERSEERR_API_KEY), "healthy": overseerr_health, "url": settings.OVERSEERR_URL},
+        "holyarrs": {"configured": holyarrs.configured(), "healthy": holyarrs_health,
+                     "url": settings.HOLYARRS_URL, "serves_requests": holyarrs.active()},
         "plex": {"configured": plex_configured(), "healthy": plex_health, "url": settings.PLEX_URL},
         "opensubtitles": {"configured": opensubtitles_configured(), "username": settings.OPENSUBTITLES_USERNAME},
         "sharing": {"configured": sharing_enabled(), "healthy": None},
@@ -316,6 +326,13 @@ async def admin_config_test(body: ConfigTest):
             if r.status_code in (401, 403):
                 return {"ok": False, "detail": "Invalid API key"}
             return {"ok": False, "detail": f"HTTP {r.status_code}"}
+
+        if svc == "holyarrs":
+            url, key = _test_value(v, "HOLYARRS_URL"), _test_value(v, "HOLYARRS_API_KEY")
+            if not (url and key):
+                return {"ok": False, "detail": "URL and API key required"}
+            ok, detail = await holyarrs.probe(url, key)
+            return {"ok": ok, "detail": detail}
 
         if svc == "mdblist":
             key = _test_value(v, "MDBLIST_API_KEY")

@@ -14,6 +14,7 @@ from .config import (
     settings,
 )
 from .opensubtitles import opensubtitles_configured
+from .overseerr import requests_backend, requests_configured
 from .plex import plex_configured
 from .plugins import all_plugins, probe_plugin
 from .share import sharing_enabled
@@ -59,7 +60,9 @@ async def capabilities():
         "share": sharing_enabled(),
         # The Plex reverse-proxy (backend mode) is only usable if we can reach Plex.
         "plex_proxy": plex_configured(),
-        "overseerr_configured": bool(settings.OVERSEERR_URL and settings.OVERSEERR_API_KEY),
+        # In-app requests work (the apps read this name whichever backend serves them).
+        "overseerr_configured": requests_configured(),
+        "requests_backend": requests_backend(),
         "plex_configured": plex_configured(),
         # Online subtitle search needs both OpenSubtitles creds and Plex (to upload).
         "opensubtitles_configured": opensubtitles_configured() and plex_configured(),

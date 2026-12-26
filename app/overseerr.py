@@ -1,4 +1,8 @@
-"""Overseerr request proxy: request media, list requested ids, and search."""
+"""Request proxy: request media, list requested ids, search and details.
+
+Overseerr by default; HolyArrs when REQUESTS_BACKEND is "holyarrs" (see
+``holyarrs.py``). The paths keep their /overseerr names because the apps call them.
+"""
 
 import time
 from typing import Optional
@@ -9,6 +13,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
+from . import holyarrs
 from .client_auth import resolve_caller_identity, require_plex_user, require_plex_user_token
 from .config import log, settings
 
@@ -176,6 +181,8 @@ async def overseerr_request(
     req: OverseerrRequest,
     token: str = Depends(require_plex_user_token),
 ):
+    if holyarrs.active():
+        return await holyarrs.request(req.tmdb_id, req.media_type, req.seasons)
     if not settings.OVERSEERR_URL or not settings.OVERSEERR_API_KEY:
         raise HTTPException(503, "Overseerr not configured")
 
@@ -218,6 +225,8 @@ async def overseerr_request(
 @router.get("/overseerr/requested", dependencies=[Depends(require_plex_user)])
 async def overseerr_requested():
     """Return all TMDB IDs that have been requested or are available in Overseerr."""
+    if holyarrs.active():
+        return await holyarrs.requested()
     if not settings.OVERSEERR_URL or not settings.OVERSEERR_API_KEY:
         return {"movie": [], "tv": []}
 
@@ -270,6 +279,8 @@ async def overseerr_requested():
 @router.get("/overseerr/search", dependencies=[Depends(require_plex_user)])
 async def overseerr_search(query: str = Query(..., min_length=1)):
     """Search Overseerr and return results in DiscoverItem format."""
+    if holyarrs.active():
+        return await holyarrs.search(query.strip())
     if not settings.OVERSEERR_URL or not settings.OVERSEERR_API_KEY:
         raise HTTPException(503, "Overseerr not configured")
 
@@ -338,6 +349,8 @@ async def overseerr_details(
     Returns overview, backdrop, runtime, genres and cast so the Discover detail page can look
     like the library one for items the user doesn't own yet.
     """
+    if holyarrs.active():
+        return await holyarrs.details(tmdb_id, media_type)
     if not settings.OVERSEERR_URL or not settings.OVERSEERR_API_KEY:
         raise HTTPException(503, "Overseerr not configured")
 
@@ -419,4 +432,15 @@ async def overseerr_details(
 
 @router.get("/overseerr/status")
 async def overseerr_status():
-    return {"configured": bool(settings.OVERSEERR_URL and settings.OVERSEERR_API_KEY)}
+    return {"configured": requests_configured(), "backend": requests_backend()}
+
+
+def requests_backend() -> str:
+    return "holyarrs" if holyarrs.active() else "overseerr"
+
+
+def requests_configured() -> bool:
+    """Whether in-app requests work, whichever backend serves them."""
+    if holyarrs.active():
+        return holyarrs.configured()
+    return bool(settings.OVERSEERR_URL and settings.OVERSEERR_API_KEY)

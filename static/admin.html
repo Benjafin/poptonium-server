@@ -1547,6 +1547,7 @@ const INTEG_DEFS = [
   {key:"plex",         name:"Plex",          icon:"film"},
   {key:"mdblist",      name:"MDbList",       icon:"star"},
   {key:"overseerr",    name:"Overseerr",     icon:"search"},
+  {key:"holyarrs",     name:"HolyArrs",      icon:"search"},
   {key:"opensubtitles",name:"OpenSubtitles", icon:"sub"},
   {key:"sharing",      name:"Share links",   icon:"globe", on:"Enabled", off:"Off"},
 ];
@@ -1559,6 +1560,8 @@ const CORE_FIELDS = {
   plex:[{k:"PLEX_URL",label:"Plex URL",ph:"http://plex:32400"},{k:"PLEX_TOKEN",label:"Token",secret:true}],
   mdblist:[{k:"MDBLIST_API_KEY",label:"API key",secret:true}],
   overseerr:[{k:"OVERSEERR_URL",label:"URL",ph:"http://overseerr:5055"},{k:"OVERSEERR_API_KEY",label:"API key",secret:true}],
+  holyarrs:[{k:"HOLYARRS_URL",label:"URL",ph:"http://holyarrs:6262"},{k:"HOLYARRS_API_KEY",label:"API key",secret:true},
+            {k:"REQUESTS_BACKEND",label:"Use HolyArrs for in-app requests instead of Overseerr",check:"holyarrs"}],
   opensubtitles:[{k:"OPENSUBTITLES_API_KEY",label:"API key",secret:true},{k:"OPENSUBTITLES_USERNAME",label:"Username"},{k:"OPENSUBTITLES_PASSWORD",label:"Password",secret:true}],
   sharing:SHARING_FIELDS,
 };
@@ -1572,6 +1575,9 @@ function coreIntegCard(def, s, cfg){
   const label = !stt.configured ? (def.off||"Not configured") : (stt.healthy===false ? "Unavailable" : (def.on||"Connected"));
   const fields = CORE_FIELDS[def.key].map(f=>{
     const isSet = cfg[f.k+"_set"];
+    if(f.check) return `<label class="auth-field" style="margin-bottom:10px;display:flex;gap:8px;align-items:center">
+      <input id="ci-${def.key}-${f.k}" type="checkbox" ${cfg[f.k]===f.check?"checked":""} style="width:auto">
+      <span style="margin:0">${esc(f.label)}</span></label>`;
     const val = f.secret ? "" : (cfg[f.k]||"");
     const ph = f.secret ? (isSet ? "Saved. Leave blank to keep it" : `Paste your ${/^[A-Z]{2}/.test(f.label) ? f.label : f.label.toLowerCase()}`) : (f.ph||"");
     return `<label class="auth-field" style="margin-bottom:10px"><span>${esc(f.label)}</span>
@@ -1596,6 +1602,7 @@ function collectCore(key){
   const out={};
   CORE_FIELDS[key].forEach(f=>{
     const el=$(`ci-${key}-${f.k}`); if(!el) return;
+    if(f.check){ out[f.k]=el.checked?f.check:""; return; }
     const v=el.value.trim();
     if(f.secret){ if(v) out[f.k]=v; } else { out[f.k]=v; }
   });
