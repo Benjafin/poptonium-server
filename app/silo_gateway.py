@@ -33,10 +33,10 @@ IMG = {"poster_width": 500, "backdrop_width": 1280, "logo_width": 500, "still_wi
 _LIST_TTL = 30
 _list_cache: dict[tuple, tuple[float, list]] = {}
 
-# Stream choices made through PUT /library/parts/{id}: (identity, file_id) ->
-# {"audio": ordinal|None, "subtitle": ordinal|-1}. Applied to the next playback
-# start and reflected as `selected` in metadata.
-_picks: dict[tuple[str, str], dict] = {}
+# Stream choices made through PUT /library/parts/{id}, per profile and file, kept in
+# SQLite (silo_picks) so they survive a restart: applied to the next playback start
+# and reflected as `selected` in metadata. Unused ones expire after PICK_TTL.
+PICK_TTL = 180 * 86400
 
 
 async def save_folds() -> None:
@@ -98,16 +98,58 @@ def remember_files(metas: list) -> None:
                 file_items[str(media["id"])] = m.get("ratingKey")
 
 
-def picks_for(s: silo.SiloSession) -> dict:
+async def ensure_state(db) -> None:
+    """Small tables for gateway state that must survive a restart."""
+    await db.execute("CREATE TABLE IF NOT EXISTS silo_picks (identity TEXT NOT NULL, file_id TEXT NOT NULL, "
+                     "audio INTEGER, subtitle INTEGER, updated_at REAL NOT NULL, PRIMARY KEY (identity, file_id))")
+    await db.execute("CREATE TABLE IF NOT EXISTS silo_play_queues (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                     "identity TEXT NOT NULL, uri TEXT, items TEXT NOT NULL, created_at REAL NOT NULL)")
+
+
+def _pick_row(row) -> dict:
     out = {}
-    for (ident, fid), p in _picks.items():
-        if ident == s.identity:
-            out[fid] = (p.get("audio"), p.get("subtitle", -2))
+    if row["audio"] is not None:
+        out["audio"] = row["audio"]
+    if row["subtitle"] is not None:
+        out["subtitle"] = row["subtitle"]
     return out
 
 
-def pick(s: silo.SiloSession, file_id: str) -> dict:
-    return _picks.get((s.identity, str(file_id)), {})
+async def picks_for(s: silo.SiloSession) -> dict:
+    """{file_id: (audio ordinal|None, subtitle ordinal|-1 off|-2 no choice)} for a profile."""
+    db = await get_db()
+    try:
+        await ensure_state(db)
+        cur = await db.execute("SELECT * FROM silo_picks WHERE identity = ?", (s.identity,))
+        rows = await cur.fetchall()
+    finally:
+        await db.close()
+    return {r["file_id"]: (r["audio"], r["subtitle"] if r["subtitle"] is not None else -2) for r in rows}
+
+
+async def pick(s: silo.SiloSession, file_id) -> dict:
+    db = await get_db()
+    try:
+        await ensure_state(db)
+        cur = await db.execute("SELECT * FROM silo_picks WHERE identity = ? AND file_id = ?",
+                               (s.identity, str(file_id)))
+        row = await cur.fetchone()
+    finally:
+        await db.close()
+    return _pick_row(row) if row else {}
+
+
+async def set_pick(s: silo.SiloSession, file_id, p: dict) -> None:
+    now = time.time()
+    db = await get_db()
+    try:
+        await ensure_state(db)
+        await db.execute("INSERT OR REPLACE INTO silo_picks (identity, file_id, audio, subtitle, updated_at) "
+                         "VALUES (?, ?, ?, ?, ?)", (s.identity, str(file_id), p.get("audio"), p.get("subtitle"), now))
+        await db.execute("DELETE FROM silo_picks WHERE updated_at < ?", (now - PICK_TTL,))
+        await db.commit()
+    finally:
+        await db.close()
 
 
 def json_out(data, status: int = 200) -> JSONResponse:
@@ -505,7 +547,7 @@ async def item_metadata(s: silo.SiloSession, rating_key: str, on_deck: bool = Fa
     season_key = None
     if item.get("type") == "episode" and item.get("series_id"):
         season_key = await season_key_for(s, item["series_id"], item.get("season_number"))
-    m = sm.metadata(item, detail=True, season_key=season_key, picks=picks_for(s))
+    m = sm.metadata(item, detail=True, season_key=season_key, picks=await picks_for(s))
     remember_files([m])
     if item.get("type") == "series":
         try:
@@ -658,7 +700,7 @@ async def select_streams(part_id: str, request: Request):
     part on the server; we keep it per profile and apply it on the next start)."""
     s = await silo.require_session(request)
     q = request.query_params
-    p = dict(pick(s, part_id))
+    p = dict(await pick(s, part_id))
     if "audioStreamID" in q:
         d = await decode_stream(q["audioStreamID"])
         if d and d[1] == "audio":
@@ -666,9 +708,7 @@ async def select_streams(part_id: str, request: Request):
     if "subtitleStreamID" in q:
         d = await decode_stream(q["subtitleStreamID"])
         p["subtitle"] = d[2] if d and d[1] == "subtitle" else -1
-    if len(_picks) > 20000:
-        _picks.clear()
-    _picks[(s.identity, str(part_id))] = p
+    await set_pick(s, part_id, p)
     return Response(status_code=200)
 
 

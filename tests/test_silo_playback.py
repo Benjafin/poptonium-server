@@ -8,6 +8,7 @@ import pytest
 import respx
 from fastapi import FastAPI
 
+from app import silo
 from app import silo_gateway as gw
 from app import silo_playback as pb
 from tests.silo_helpers import PROFILE, SILO, TOKEN, auth, client_for, make_session, silo_on  # noqa: F401
@@ -44,7 +45,6 @@ def plan(delivery="server_remux_hls", protocol="hls", url=HLS_URL, transformatio
 async def _session():
     await make_session()
     pb._plays.clear()
-    pb._queues.clear()
     gw.file_items.clear()
 
 
@@ -109,7 +109,7 @@ async def test_derived_and_passed_through_capabilities():
 async def test_start_body_maps_plex_params():
     _item()
     start = _start_route(plan())
-    gw._picks[(f"silo:7:{PROFILE}", "42")] = {"audio": 1, "subtitle": 1}
+    await gw.set_pick(await silo.session_for(TOKEN), "42", {"audio": 1, "subtitle": 1})
     async with client_for(pb.router) as ac:
         await ac.get("/silo/video/:/transcode/universal/decision",
                      params=_q(protocol="http", directPlay=1, maxVideoBitrate=4000, directStreamAudio=0,
@@ -133,7 +133,7 @@ async def test_start_body_maps_plex_params():
 async def test_explicit_stream_params_and_subtitles_none():
     _item()
     start = _start_route(plan(), plan())
-    gw._picks[(f"silo:7:{PROFILE}", "42")] = {"subtitle": 2}
+    await gw.set_pick(await silo.session_for(TOKEN), "42", {"subtitle": 2})
     async with client_for(pb.router) as ac:
         await ac.get("/silo/video/:/transcode/universal/decision",
                      params=_q(audioStreamID=42010, subtitleStreamID=42202, offset="x"))
@@ -557,3 +557,33 @@ async def test_new_decision_replaces_same_playback_session_and_idle_reaper():
     pb._plays["c"].token = "psg_gone"  # its owner signed out meanwhile
     assert await pb.reap_idle(_t.time() + pb.IDLE_STOP + 5) == 2
     assert stop.call_count == 2 and pb._plays == {}
+
+
+@respx.mock
+async def test_play_queue_and_picks_persist_and_expire():
+    """Both live in SQLite: nothing in process memory is needed after a restart,
+    and old rows are dropped."""
+    _item()
+    s = await silo.session_for(TOKEN)
+    async with client_for(pb.router) as ac:
+        r = await ac.post("/silo/playQueues", params={"uri": f"/library/metadata/{RK}", "X-Plex-Token": TOKEN})
+        qid = r.json()["MediaContainer"]["playQueueID"]
+        item_id = r.json()["MediaContainer"]["Metadata"][0]["playQueueItemID"]
+        assert item_id == qid * 1000 + 1
+        db = await gw.get_db()
+        try:
+            await db.execute("UPDATE silo_play_queues SET created_at = 0 WHERE id = ?", (qid,))
+            await db.commit()
+        finally:
+            await db.close()
+        gone = await ac.get(f"/silo/playQueues/{qid}", params={"X-Plex-Token": TOKEN})
+    assert gone.status_code == 404
+    await gw.set_pick(s, "1", {"audio": 2})
+    db = await gw.get_db()
+    try:
+        await db.execute("UPDATE silo_picks SET updated_at = 0")
+        await db.commit()
+    finally:
+        await db.close()
+    await gw.set_pick(s, "2", {"subtitle": -1})
+    assert await gw.picks_for(s) == {"2": (None, -1)}

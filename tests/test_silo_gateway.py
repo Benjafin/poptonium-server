@@ -6,6 +6,7 @@ import httpx
 import pytest
 import respx
 
+from app import silo
 from app import silo_gateway as gw
 from app import silo_map as sm
 from app.config import settings
@@ -476,8 +477,9 @@ async def test_stream_selection_is_remembered_and_shown():
     sel = {s["id"] for s in streams if s.get("selected")}
     assert sel == {42000, 42010, 42202}
     s = await make_session(token="psg_x2", profile_id="p9")
-    assert gw.pick(s, "42") == {}
-    assert gw._picks[(f"silo:7:{PROFILE}", "42")] == {"audio": 0, "subtitle": -1}
+    assert await gw.pick(s, "42") == {}
+    me = await silo.session_for(TOKEN)
+    assert await gw.pick(me, "42") == {"audio": 0, "subtitle": -1}  # stored in SQLite
 
 
 @respx.mock

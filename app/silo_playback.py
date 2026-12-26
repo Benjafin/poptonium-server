@@ -22,7 +22,6 @@ profile parameters (``X-Plex-Client-Profile-Extra``, ``X-Plex-Platform``,
 """
 
 import asyncio
-import itertools
 import json
 import re
 import time
@@ -434,7 +433,7 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
     version = versions[min(max(mi, 0), len(versions) - 1)]
     platform = platform or _platform(request)
     body = start_body(request, s, await silo.installation_id(s), version,
-                      gw.pick(s, version["file_id"]), platform)
+                      await gw.pick(s, version["file_id"]), platform)
     if deliveries_only:
         d = body["client_playback_context"]["deliveries"]
         body["client_playback_context"]["deliveries"] = {deliveries_only: dict(d[deliveries_only], enabled=True)}
@@ -443,7 +442,7 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
     play = Play(key, s, silo.token_from(request) or "", rk, version["file_id"], decision, digest)
     play.psid = psid
     _ensure_reaper()
-    meta = sm.metadata(item, detail=True, picks=gw.picks_for(s))
+    meta = sm.metadata(item, detail=True, picks=await gw.picks_for(s))
     gw.remember_files([meta])
     play.plex_decision = plex_decision(meta, mi, decision)
     await gw.save_folds()
@@ -601,7 +600,7 @@ async def _start_file(request: Request, s: silo.SiloSession, file_id: str) -> Pl
         raise HTTPException(404, "No such file")
     _prune()
     body = start_body(request, s, await silo.installation_id(s), {"file_id": str(file_id)},
-                      gw.pick(s, file_id), _platform(request))
+                      await gw.pick(s, file_id), _platform(request))
     body["start_position"] = 0.0
     body.pop("subtitle_track_index", None)
     d = body["client_playback_context"]["deliveries"]
@@ -761,10 +760,41 @@ async def subtitle_stream(stream: str, request: Request):
 
 # ---------- play queues ----------
 
-# Small integers (the clients hold these in 32-bit Ints); unique per process.
-_queue_ids = itertools.count(int(time.time()) % 100_000 * 10 + 1)
-_queue_item_ids = itertools.count(int(time.time()) % 100_000 * 1000 + 1)
-_queues: dict[int, dict] = {}
+# Play queues live in SQLite (silo_play_queues) so up-next survives a restart. Ids
+# are the row id and row id * 1000 + position: small integers (the clients hold
+# them in 32-bit Ints). Queues older than QUEUE_TTL are dropped.
+QUEUE_TTL = 3 * 86400
+
+
+async def _queue(qid: int) -> Optional[dict]:
+    db = await gw.get_db()
+    try:
+        await gw.ensure_state(db)
+        cur = await db.execute("SELECT * FROM silo_play_queues WHERE id = ?", (qid,))
+        row = await cur.fetchone()
+    finally:
+        await db.close()
+    if not row or row["created_at"] < time.time() - QUEUE_TTL:
+        return None
+    return {"identity": row["identity"], "uri": row["uri"], "items": json.loads(row["items"])}
+
+
+async def _save_queue(identity: str, uri: str, items: list) -> int:
+    now = time.time()
+    db = await gw.get_db()
+    try:
+        await gw.ensure_state(db)
+        await db.execute("DELETE FROM silo_play_queues WHERE created_at < ?", (now - QUEUE_TTL,))
+        cur = await db.execute("INSERT INTO silo_play_queues (identity, uri, items, created_at) VALUES (?, ?, '[]', ?)",
+                               (identity, uri, now))
+        qid = cur.lastrowid
+        for i, it in enumerate(items):
+            it["playQueueItemID"] = qid * 1000 + i + 1
+        await db.execute("UPDATE silo_play_queues SET items = ? WHERE id = ?", (json.dumps(items), qid))
+        await db.commit()
+    finally:
+        await db.close()
+    return qid
 
 
 async def _next_episodes(s: silo.SiloSession, item: dict, limit: int = 25) -> list:
@@ -792,8 +822,7 @@ async def _next_episodes(s: silo.SiloSession, item: dict, limit: int = 25) -> li
     return out
 
 
-def _queue_container(qid: int) -> dict:
-    qd = _queues[qid]
+def _queue_container(qid: int, qd: dict) -> dict:
     return {"MediaContainer": {
         "size": len(qd["items"]), "playQueueID": qid, "playQueueVersion": 1,
         "playQueueSelectedItemID": qd["items"][0]["playQueueItemID"] if qd["items"] else 0,
@@ -819,15 +848,10 @@ async def create_play_queue(request: Request):
             items += await _next_episodes(s, item)
         except HTTPException as e:
             log.info("Silo play queue: next episodes failed: %s", e.detail)
-    qid = next(_queue_ids)
-    for i, it in enumerate(items):
-        it["playQueueItemID"] = next(_queue_item_ids)
     gw.remember_files(items)
-    if len(_queues) > 2000:
-        _queues.clear()
-    _queues[qid] = {"identity": s.identity, "uri": uri, "items": items}
+    qid = await _save_queue(s.identity, uri, items)
     await gw.save_folds()
-    return _queue_container(qid)
+    return _queue_container(qid, {"uri": uri, "items": items})
 
 
 @router.get("/playQueues/{queue_id}")
@@ -837,7 +861,7 @@ async def get_play_queue(queue_id: str, request: Request):
         qid = int(queue_id)
     except ValueError:
         raise HTTPException(404, "No such play queue")
-    qd = _queues.get(qid)
+    qd = await _queue(qid)
     if not qd or qd["identity"] != s.identity:
         raise HTTPException(404, "No such play queue")
-    return _queue_container(qid)
+    return _queue_container(qid, qd)

@@ -49,7 +49,12 @@ def _reset_caches():
     silo._session_cache.clear()
     silo._server_cache.update(expiry=0.0, info=None)
     silo_gateway._list_cache.clear()
-    silo_gateway._picks.clear()
+    import sqlite3
+    con = sqlite3.connect(os.environ["DB_PATH"])
+    for table in ("silo_picks", "silo_play_queues"):
+        con.execute(f"DROP TABLE IF EXISTS {table}")
+    con.commit()
+    con.close()
     from app import silo_map
     silo_map.art_seen.clear()
     yield
