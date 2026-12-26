@@ -318,17 +318,52 @@ async def section_items(s: silo.SiloSession, library_id: str, plex_type: Optiona
     return metas
 
 
+_ALL_SKIP = {"type", "sort", "genre", "actor", "director", "includeGuids"}
+
+
+def _filtered(metas: list, query: list[tuple[str, str]]) -> list:
+    metas = _apply_filters(metas, [(k, v) for k, v in query
+                                   if k not in _ALL_SKIP and not k.startswith("X-Plex")])
+    return _sort(metas, dict(query).get("sort"))
+
+
+# Plex sort -> Silo catalog sort.
+_SILO_SORT = {"addedAt:desc": "-added_at", "addedAt": "added_at", "addedAt:asc": "added_at",
+              "titleSort": "title", "titleSort:asc": "title", "titleSort:desc": "-title",
+              "year:desc": "-year", "year": "year", "year:asc": "year",
+              "originallyAvailableAt:desc": "-release_date", "originallyAvailableAt": "release_date",
+              "audienceRating:desc": "-rating", "rating:desc": "-rating"}
+
+
+async def section_top(s: silo.SiloSession, library_id: str, plex_type: Optional[str],
+                      silo_sort: str, n: int) -> list:
+    """The first `n` items of a library in Silo's sort order, as Plex Metadata."""
+    libs = {str(lib["id"]): lib for lib in await libraries(s)}
+    lib = libs.get(library_id)
+    if lib is None:
+        return []
+    stype = {"1": "movie", "2": "series", "4": "episode"}.get(plex_type or "") or (
+        "movie" if lib["type"] == "movies" else "series")
+    if (stype == "movie") != (lib["type"] == "movies"):
+        return []
+    key = (s.identity, library_id, plex_type, silo_sort, n)
+    hit = _list_cache.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    data = await silo.get_json(s, "catalog", {**IMG, "library_id": library_id, "type": stype,
+                                              "sort": silo_sort, "limit": min(n, _PAGE), "skip_total": "true"})
+    metas = [sm.metadata(i, library_id=library_id) for i in data.get("items") or []]
+    _list_cache[key] = (time.time() + _LIST_TTL, metas)
+    return metas
+
+
 @router.get("/library/sections/{key}/all")
 async def section_all(key: str, request: Request):
     s = await silo.require_session(request)
     q = request.query_params
     metas = await section_items(s, key, q.get("type"), genre=q.get("genre") or None,
                                 person=q.get("actor") or q.get("director") or None)
-    skip = {"type", "sort", "genre", "actor", "director", "includeGuids", "X-Plex-Token",
-            "X-Plex-Container-Start", "X-Plex-Container-Size"}
-    metas = _apply_filters(metas, [(k, v) for k, v in q.multi_items()
-                                   if k not in skip and not k.startswith("X-Plex")])
-    metas = _sort(metas, q.get("sort"))
+    metas = _filtered(metas, list(q.multi_items()))
     resp = await _listing(request, metas, librarySectionID=key)
     if q.get("sort", "").startswith("mdblistRating"):
         # The rating is injected during enrichment, so sort again afterwards.
@@ -337,6 +372,74 @@ async def section_all(key: str, request: Request):
         data["MediaContainer"]["Metadata"] = _sort(data["MediaContainer"]["Metadata"], q.get("sort"))
         return json_out(data)
     return resp
+
+
+async def map_library(s: silo.SiloSession, key: str) -> Optional[str]:
+    """A library key from a section config (written against Plex) as a Silo
+    library id: kept when Silo has that id with the same media type, otherwise
+    the first Silo library of the Plex library's type."""
+    from .plex import plex_configured, plex_get
+    libs = await libraries(s)
+    ids = {str(lib["id"]): lib for lib in libs}
+    want = None
+    if plex_configured():
+        data = await plex_get("/library/sections", cache_ttl=300)
+        for d in (data or {}).get("MediaContainer", {}).get("Directory", []):
+            if str(d.get("key")) == key:
+                want = {"movie": "movies", "show": "series"}.get(d.get("type"))
+    if key in ids and (want is None or ids[key]["type"] == want):
+        return key
+    for lib in libs:
+        if want and lib["type"] == want:
+            return str(lib["id"])
+    return None
+
+
+_EMPTY = {"MediaContainer": {"size": 0, "Metadata": []}}
+
+
+async def plex_get_as(s: silo.SiloSession, path: str, params: Optional[dict] = None) -> dict:
+    """What ``plex.plex_get`` would answer for `path`, answered from Silo for this
+    session, so Plex-written backend features (section resolution) work for Silo
+    callers. Plex-only data (sessions, history, accounts) comes back empty."""
+    parts = urlsplit(path)
+    query = parse_qsl(parts.query, keep_blank_values=True) + [(k, str(v)) for k, v in (params or {}).items()]
+    p = parts.path.rstrip("/")
+    try:
+        if p == "/library/sections":
+            dirs = [{"key": str(lib["id"]), "title": lib.get("name") or "",
+                     "type": "movie" if lib["type"] == "movies" else "show"} for lib in await libraries(s)]
+            return {"MediaContainer": {"size": len(dirs), "Directory": dirs}}
+        m = re.fullmatch(r"/library/sections/([^/]+)/all", p)
+        if m:
+            keys = dict(query)
+            if any(keys.get(k) for k in ("director", "actor", "country")):
+                return _EMPTY  # Plex tag ids mean nothing on Silo
+            lib = await map_library(s, m.group(1))
+            if lib is None:
+                return _EMPTY
+            start = int(keys.get("X-Plex-Container-Start") or 0)
+            size = keys.get("X-Plex-Container-Size")
+            filters = [k for k, _ in query if k not in _ALL_SKIP and not k.startswith("X-Plex")]
+            silo_sort = _SILO_SORT.get(keys.get("sort") or "")
+            if size and not filters and silo_sort:
+                # Only the top of a sorted listing is wanted: let Silo sort and cut.
+                metas = await section_top(s, lib, keys.get("type"), silo_sort, start + int(size))
+                return sm.container(metas[start:], totalSize=len(metas))
+            metas = _filtered(await section_items(s, lib, keys.get("type")), query)
+            window = metas[start:start + int(size)] if size else metas[start:]
+            return sm.container(window, totalSize=len(metas))
+        m = re.fullmatch(r"/library/metadata/([^/]+)/children", p)
+        if m:
+            metas, extra = await children_data(s, unquote(m.group(1)))
+            return sm.container(metas, **extra)
+        m = re.fullmatch(r"/library/metadata/([^/]+)", p)
+        if m:
+            return sm.container([await item_metadata(s, unquote(m.group(1)))])
+    except HTTPException as e:
+        log.info("Silo plex_get_as %s -> %s", path, e.status_code)
+        return None
+    return _EMPTY
 
 
 @router.get("/library/sections/{key}/genre")
@@ -431,19 +534,17 @@ async def metadata(rating_key: str, request: Request):
     return json_out(data)
 
 
-@router.get("/library/metadata/{rating_key}/children")
-async def children(rating_key: str, request: Request):
-    s = await silo.require_session(request)
-    rk = unquote(rating_key)
+async def children_data(s: silo.SiloSession, rk: str) -> tuple[list, dict]:
+    """(Metadata list, extra MediaContainer fields) for /children of a show,
+    season or collection."""
     if rk.startswith("collection-"):
-        return await _listing(request, await collection_items(s, rk))
+        return await collection_items(s, rk), {}
     item = await silo.get_json(s, f"catalog/items/{quote(rk, safe='')}")
     if item.get("type") == "series":
         data = await silo.get_json(s, f"catalog/series/{quote(rk, safe='')}/seasons", IMG)
         metas = [sm.metadata(dict(x, type="season", series_id=rk, series_title=item.get("title")),
                              series=item) for x in data.get("items") or []]
-        return await _listing(request, metas, enrich=False, trim=False,
-                              key=rk, parentTitle=item.get("title"), viewGroup="season")
+        return metas, {"key": rk, "parentTitle": item.get("title"), "viewGroup": "season"}
     if item.get("type") == "season":
         series = {"content_id": item.get("series_id"), "title": item.get("series_title")}
         try:
@@ -457,9 +558,17 @@ async def children(rating_key: str, request: Request):
             m["parentThumb"] = m.get("parentThumb") or sm.art_path(item.get("poster_url"))
         metas.sort(key=lambda m: m.get("index") or 0)
         remember_files(metas)
-        return await _listing(request, metas, enrich=False, trim=False, key=rk,
-                              parentIndex=item.get("season_number"), viewGroup="episode")
-    return await _listing(request, [])
+        return metas, {"key": rk, "parentIndex": item.get("season_number"), "viewGroup": "episode"}
+    return [], {}
+
+
+@router.get("/library/metadata/{rating_key}/children")
+async def children(rating_key: str, request: Request):
+    s = await silo.require_session(request)
+    rk = unquote(rating_key)
+    metas, extra = await children_data(s, rk)
+    plain = not rk.startswith("collection-")
+    return await _listing(request, metas, enrich=not plain, trim=not plain, **extra)
 
 
 @router.get("/library/onDeck")

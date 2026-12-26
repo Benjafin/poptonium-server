@@ -45,6 +45,7 @@ from . import (
     share,
     silo,
     silo_gateway,
+    silo_playback,
     subtitle_prefs,
 )
 
@@ -95,6 +96,7 @@ for _module in (
     auth,
     silo,
     silo_gateway,
+    silo_playback,
 ):
     api.include_router(_module.router)
 

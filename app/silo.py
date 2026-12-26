@@ -15,6 +15,7 @@ refreshing the access token when it runs out. Logout ends the Silo session.
 """
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import secrets
@@ -40,6 +41,9 @@ _VALID_TTL = 300
 _session_cache: dict[str, tuple[float, "SiloSession"]] = {}
 _refresh_locks: dict[str, asyncio.Lock] = {}
 _server_cache: dict = {"expiry": 0.0, "info": None}
+
+# The Silo session a backend feature (section resolution) runs for; None = Plex.
+CALLER: contextvars.ContextVar = contextvars.ContextVar("silo_caller", default=None)
 
 
 def configured() -> bool:

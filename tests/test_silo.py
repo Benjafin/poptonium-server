@@ -343,3 +343,23 @@ async def test_admin_config_test_and_status():
     settings._values["SILO_URL"] = ""
     assert await admin._probe_silo() is None
     assert (await admin.admin_config_test(admin.ConfigTest(service="silo")))["ok"] is False
+
+
+@respx.mock
+async def test_gateway_session_survives_a_restart():
+    """Sessions live in SQLite: with every in-memory cache gone (a restart or
+    redeploy), the token still resolves and refreshes from the stored row."""
+    respx.post(f"{SILO}/auth/login").mock(return_value=httpx.Response(200, json=dict(PAIR, expires_in=60)))
+    respx.get(f"{SILO}/profiles").mock(return_value=_profiles(_p(PROFILE, "Ann")))
+    ref = respx.post(f"{SILO}/auth/refresh").mock(return_value=httpx.Response(
+        200, json={"access_token": "at-after", "refresh_token": "rt-after", "expires_in": 3600}))
+    async with client_for(silo.router) as ac:
+        token = (await ac.post("/silo/auth/login", json={"username": "u", "password": "p"})).json()["token"]
+    silo._session_cache.clear()
+    silo._refresh_locks.clear()
+    s = await silo.session_for(token)
+    assert s is not None and s.identity == f"silo:7:{PROFILE}"
+    assert s.access_token == "at-after"  # refreshed ahead of expiry
+    assert json.loads(ref.calls.last.request.content) == {"refresh_token": "rt-new"}
+    row = await silo._load(silo._digest(token))
+    assert row.refresh_token == "rt-after"
