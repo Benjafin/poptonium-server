@@ -21,7 +21,6 @@ profile parameters (``X-Plex-Client-Profile-Extra``, ``X-Plex-Platform``,
 ``directPlay``/``directStream``/``directStreamAudio``, ``maxVideoBitrate``).
 """
 
-import asyncio
 import json
 import re
 import time
@@ -44,9 +43,9 @@ router = APIRouter(prefix="/silo")
 
 _PLAY_TTL = 6 * 3600
 # Silo limits concurrent transcodes, so sessions nobody touches (no segment,
-# byte range, timeline or ping) for this long are stopped.
+# byte range, timeline or ping) for this long are stopped (reap_idle, run every
+# minute by the scheduler, see server.startup).
 IDLE_STOP = 300
-_reaper: Optional[asyncio.Task] = None
 
 
 class Play:
@@ -73,9 +72,26 @@ class Play:
         self.stopped = False
         self.psid: Optional[str] = None
         self.last_seen = time.time()
+        self.token_hash = silo._digest(token) if token else None
+        self.decision = decision
 
     def touch(self) -> None:
         self.last_seen = time.time()
+
+    @classmethod
+    def restore(cls, row) -> "Play":
+        p = cls.__new__(cls)
+        decision = json.loads(row["decision"])
+        plan = decision.get("playback_plan") or {}
+        p.key, p.identity, p.token, p.token_hash = row["key"], row["identity"], "", row["token_hash"]
+        p.rating_key, p.file_id, p.decision = row["rating_key"], row["file_id"], decision
+        p.silo_sid, p.plan, p.delivery = decision.get("session_id"), plan, plan.get("delivery")
+        p.stream_url = (plan.get("stream") or {}).get("url") or ""
+        p.sequence, p.position, p.paused = row["sequence"], row["position"], False
+        p.created, p.last_seen = row["created_at"], time.time()
+        p.params_digest, p.psid, p.stopped = row["params_digest"], row["psid"], False
+        p.plex_decision = json.loads(row["plex_decision"]) if row["plex_decision"] else None
+        return p
 
     @property
     def is_hls(self) -> bool:
@@ -83,7 +99,74 @@ class Play:
 
 
 _plays: dict[str, Play] = {}
+# Live plays are also kept in SQLite (silo_plays), so a backend restart doesn't
+# lose the mapping to Silo sessions that are still running.
+_loaded = False
 
+
+async def _plays_db():
+    db = await gw.get_db()
+    await db.execute("CREATE TABLE IF NOT EXISTS silo_plays (key TEXT PRIMARY KEY, identity TEXT NOT NULL, "
+                     "token_hash TEXT, rating_key TEXT, file_id TEXT, decision TEXT NOT NULL, "
+                     "params_digest TEXT, plex_decision TEXT, psid TEXT, sequence INTEGER NOT NULL DEFAULT 0, "
+                     "position REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL)")
+    return db
+
+
+async def _persist(play: Play) -> None:
+    db = await _plays_db()
+    try:
+        await db.execute(
+            "INSERT OR REPLACE INTO silo_plays (key, identity, token_hash, rating_key, file_id, decision, "
+            "params_digest, plex_decision, psid, sequence, position, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (play.key, play.identity, play.token_hash, play.rating_key, play.file_id, json.dumps(play.decision),
+             play.params_digest, json.dumps(play.plex_decision) if play.plex_decision else None, play.psid,
+             play.sequence, play.position, play.created))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def _save_progress(play: Play) -> None:
+    db = await _plays_db()
+    try:
+        await db.execute("UPDATE silo_plays SET sequence = ?, position = ? WHERE key = ?",
+                         (play.sequence, play.position, play.key))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def _forget(*keys: str) -> None:
+    if not keys:
+        return
+    db = await _plays_db()
+    try:
+        await db.executemany("DELETE FROM silo_plays WHERE key = ?", [(k,) for k in keys])
+        await db.execute("DELETE FROM silo_plays WHERE created_at < ?", (time.time() - _PLAY_TTL,))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def _ensure_loaded() -> None:
+    """Load persisted live plays once per process (after a restart)."""
+    global _loaded
+    if _loaded:
+        return
+    _loaded = True
+    db = await _plays_db()
+    try:
+        cur = await db.execute("SELECT * FROM silo_plays WHERE created_at > ?", (time.time() - _PLAY_TTL,))
+        rows = await cur.fetchall()
+    finally:
+        await db.close()
+    for row in rows:
+        if row["key"] not in _plays:
+            _plays[row["key"]] = Play.restore(row)
+    if rows:
+        log.info("Silo gateway: picked up %d live playback sessions", len(rows))
+    
 
 def _prune():
     cutoff = time.time() - _PLAY_TTL
@@ -93,36 +176,20 @@ def _prune():
 
 async def reap_idle(now: Optional[float] = None) -> int:
     """Stop plays idle for IDLE_STOP seconds. Returns how many were stopped."""
+    await _ensure_loaded()
     now = now or time.time()
     stopped = 0
     for play in [p for p in _plays.values() if not p.stopped and now - p.last_seen > IDLE_STOP]:
-        s = await silo.session_for(play.token)
+        s = await silo.session_by_hash(play.token_hash) if play.token_hash else None
         if s is None:
             play.stopped = True
+            await _forget(play.key)
         else:
             await stop_play(s, play)
         stopped += 1
         log.info("Silo play %s stopped after %ds idle", play.key, int(now - play.last_seen))
     _prune()
     return stopped
-
-
-async def _reap_loop():  # pragma: no cover - timing loop around reap_idle
-    while True:
-        await asyncio.sleep(60)
-        try:
-            await reap_idle()
-        except Exception as e:
-            log.warning("Silo idle reaper: %s", e)
-
-
-def _ensure_reaper():
-    global _reaper
-    if _reaper is None or _reaper.done():
-        try:
-            _reaper = asyncio.get_running_loop().create_task(_reap_loop())
-        except RuntimeError:  # pragma: no cover
-            pass
 
 
 def _latest(identity: str, *, rating_key: str = None, file_id: str = None,
@@ -155,20 +222,29 @@ _PLATFORM_DEFAULTS = {
             "containers": ["mkv", "mp4", "mov", "webm", "avi", "ts"], "hdr": True, "form": "mobile", "ass": True},
     "android": {"video": ["h264", "hevc", "vp9", "av1"], "audio": ["aac", "mp3", "opus", "vorbis", "flac", "ac3", "eac3"],
                 "containers": ["mkv", "mp4", "webm", "ts"], "hdr": False, "form": "mobile", "ass": True},
+    # A platform we can't tell ("Generic" alone): only what every player handles.
+    "generic": {"video": ["h264"], "audio": ["aac"], "containers": ["mp4", "ts", "hls"],
+                "hdr": False, "form": "mobile", "ass": False},
 }
 _CODEC_ALIASES = {"h265": "hevc", "x264": "h264", "avc": "h264", "mpeg2": "mpeg2video",
                   "dca": "dts", "dts-hd": "dts", "pcm_s16le": "pcm", "mp4a": "aac"}
 
 
 def _platform(request: Request) -> str:
+    """chromecast, android, ios or generic, from the query and the headers together:
+    the apps send X-Plex-Platform=Generic in transcode queries and their real
+    platform in the header."""
     q, h = request.query_params, request.headers
-    raw = (q.get("X-Plex-Platform") or h.get("X-Plex-Platform") or "").lower()
-    product = (q.get("X-Plex-Product") or h.get("X-Plex-Product") or "").lower()
-    if "chromecast" in raw or "cast" in product:
+    said = " ".join(v.lower() for v in (q.get("X-Plex-Platform"), h.get("X-Plex-Platform"),
+                                         q.get("X-Plex-Device"), h.get("X-Plex-Device")) if v)
+    product = " ".join(v.lower() for v in (q.get("X-Plex-Product"), h.get("X-Plex-Product")) if v)
+    if "chromecast" in said or "cast" in product:
         return "chromecast"
-    if "android" in raw:
+    if "android" in said:
         return "android"
-    return "ios"  # iOS sends "Generic" on transcode requests
+    if re.search(r"\b(ios|ipados|tvos|iphone|ipad)\b", said):
+        return "ios"
+    return "generic"
 
 
 def _profile_codecs(extra: str) -> dict:
@@ -193,10 +269,11 @@ def _max_resolution(request: Request) -> Optional[str]:
     return f"{m.group(1)}p" if m else None
 
 
-def client_capabilities(request: Request) -> tuple[dict, dict]:
-    """(client_capabilities, platform defaults) for a Plex transcode request."""
+def client_capabilities(request: Request, derive: bool = False) -> tuple[dict, dict]:
+    """(client_capabilities, platform defaults) for a Plex transcode request.
+    `derive` ignores a clientCapabilities parameter (Silo refused it)."""
     plat = _PLATFORM_DEFAULTS[_platform(request)]
-    raw = request.query_params.get("clientCapabilities")
+    raw = None if derive else request.query_params.get("clientCapabilities")
     if raw:
         try:
             caps = json.loads(raw)
@@ -233,9 +310,9 @@ def _delivery(enabled: bool, containers, video, audio, plat: dict, embedded_text
 
 
 def start_body(request: Request, s: silo.SiloSession, installation_id: str, version: dict,
-               pick: dict, platform: str) -> dict:
+               pick: dict, platform: str, derive: bool = False) -> dict:
     q = request.query_params
-    caps, plat = client_capabilities(request)
+    caps, plat = client_capabilities(request, derive)
     video, audio = caps.get("codecs_video") or [], caps.get("codecs_audio") or []
     if q.get("directStreamAudio") == "0":
         audio = ["aac"]  # Plex's "convert the audio": only AAC passes unconverted
@@ -245,7 +322,7 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
     deliveries = {
         "original_http": _delivery(direct_play, caps.get("containers") or [], video, audio, plat,
                                    embedded_text=True,
-                                   claims=() if platform == "chromecast" else ("client_selected_audio_track_v1",)),
+                                   claims=("client_selected_audio_track_v1",) if platform in ("ios", "android") else ()),
         # Always offered: Silo converts audio and re-encodes video only into HLS.
         "hls": _delivery(True, ["hls"], video, audio, plat, embedded_text=False,
                          h264_8bit_only=platform == "chromecast"),
@@ -260,7 +337,7 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
         offset = 0.0
     body = {
         "installation_id": installation_id, "protocol_version": 3,
-        "client_features": ["playback_plan_v3"], "file_id": str(version["file_id"]),
+        "client_features": ["playback_plan_v3", "subrip_sidecar_v1"], "file_id": str(version["file_id"]),
         "profile_id": s.profile_id, "playback_attempt_id": str(uuid.uuid4()),
         "quality_preference": "auto", "subtitle_fidelity_preference": "preserve",
         "start_position": offset, "client_capabilities": caps,
@@ -403,9 +480,23 @@ def plex_decision(item_meta: dict, media_index: int, decision: dict) -> dict:
     }}
 
 
+async def _silo_start(request: Request, s: silo.SiloSession, body_for) -> dict:
+    """POST playback/start with body_for(derive); when Silo refuses a client-sent
+    clientCapabilities (422), log it and start again with derived capabilities."""
+    try:
+        r = await silo.call(s, "POST", "playback/start", json_body=body_for(False), timeout=60)
+    except HTTPException as e:
+        if e.status_code != 422 or not request.query_params.get("clientCapabilities"):
+            raise
+        log.info("Silo refused the client's clientCapabilities (%s); using derived ones", e.detail)
+        r = await silo.call(s, "POST", "playback/start", json_body=body_for(True), timeout=60)
+    return r.json()
+
+
 async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] = None,
                  deliveries_only: Optional[str] = None) -> Play:
     """Start (or reuse, for the same session and query) a Silo session for `path`."""
+    await _ensure_loaded()
     _prune()
     key = _session_key(request)
     digest = _digest(request)
@@ -432,22 +523,24 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
         mi = 0
     version = versions[min(max(mi, 0), len(versions) - 1)]
     platform = platform or _platform(request)
-    body = start_body(request, s, await silo.installation_id(s), version,
-                      await gw.pick(s, version["file_id"]), platform)
-    if deliveries_only:
-        d = body["client_playback_context"]["deliveries"]
-        body["client_playback_context"]["deliveries"] = {deliveries_only: dict(d[deliveries_only], enabled=True)}
-    r = await silo.call(s, "POST", "playback/start", json_body=body, timeout=60)
-    decision = r.json()
+    inst, choice = await silo.installation_id(s), await gw.pick(s, version["file_id"])
+
+    def body_for(derive: bool) -> dict:
+        body = start_body(request, s, inst, version, choice, platform, derive)
+        if deliveries_only:
+            d = body["client_playback_context"]["deliveries"]
+            body["client_playback_context"]["deliveries"] = {deliveries_only: dict(d[deliveries_only], enabled=True)}
+        return body
+    decision = await _silo_start(request, s, body_for)
     play = Play(key, s, silo.token_from(request) or "", rk, version["file_id"], decision, digest)
     play.psid = psid
-    _ensure_reaper()
     meta = sm.metadata(item, detail=True, picks=await gw.picks_for(s))
     gw.remember_files([meta])
     play.plex_decision = plex_decision(meta, mi, decision)
     await gw.save_folds()
     if decision.get("outcome") == "playable":
         _plays[key] = play
+        await _persist(play)
         log.info("Silo play %s: %s %s -> %s (%s)", key, rk, version["file_id"], play.delivery,
                  (play.plan.get("decision_reason") or ""))
     else:
@@ -507,15 +600,26 @@ async def _open(url: str, request: Request, headers: dict) -> httpx.Response:
         raise HTTPException(502, f"Silo media unreachable: {e}")
 
 
+def _session_ended() -> Response:
+    """The answer for media of a playback session that no longer runs: 410 with
+    ``{"error": "playback_session_ended"}``. Clients start a new decision at the
+    current position."""
+    return JSONResponse({"error": "playback_session_ended",
+                         "detail": "Start playback again from the current position"}, status_code=410)
+
+
 async def _pipe(url: str, request: Request, headers: dict) -> Response:
     up = await _open(url, request, headers)
     out = {k: v for k, v in up.headers.items() if k.lower() in _PASS_HEADERS}
     if up.status_code >= 400:
         body = await up.aread()
         await up.aclose()
-        status = 404 if up.status_code == 410 else up.status_code
-        return Response(content=body, status_code=status, headers={k: v for k, v in out.items()
-                                                                     if k.lower() == "content-type"})
+        if up.status_code == 410:
+            return _session_ended()
+        keep = {k: v for k, v in out.items() if k.lower() == "content-type"}
+        if up.headers.get("retry-after"):
+            keep["Retry-After"] = up.headers["retry-after"]
+        return Response(content=body, status_code=up.status_code, headers=keep)
     return StreamingResponse(up.aiter_raw(), status_code=up.status_code, headers=out,
                              background=BackgroundTask(up.aclose))
 
@@ -566,9 +670,10 @@ async def _hls(request: Request, play: Play, silo_path: str) -> Response:
 @router.api_route("/hls/{play_key}/{rest:path}", methods=["GET", "HEAD"])
 async def hls(play_key: str, rest: str, request: Request):
     s = await silo.require_session(request)
+    await _ensure_loaded()
     play = _plays.get(unquote(play_key))
     if play is None or play.identity != s.identity or play.stopped:
-        raise HTTPException(404, "Playback session ended")
+        return _session_ended()
     if not play.silo_sid or play.silo_sid not in rest:
         raise HTTPException(403, "Not part of this playback session")
     play.touch()
@@ -584,6 +689,7 @@ async def part_file(part_id: str, rest: str, request: Request):
     """Direct play: the original file through the item's original_http session,
     starting one (from position 0; the player seeks) when there is none."""
     s = await silo.require_session(request)
+    await _ensure_loaded()
     play = _latest(s.identity, file_id=part_id, delivery="original_http")
     if play is None:
         play = await _start_file(request, s, part_id)
@@ -599,14 +705,26 @@ async def _start_file(request: Request, s: silo.SiloSession, file_id: str) -> Pl
     if not str(file_id).isdigit():
         raise HTTPException(404, "No such file")
     _prune()
-    body = start_body(request, s, await silo.installation_id(s), {"file_id": str(file_id)},
-                      await gw.pick(s, file_id), _platform(request))
-    body["start_position"] = 0.0
-    body.pop("subtitle_track_index", None)
-    d = body["client_playback_context"]["deliveries"]
-    body["client_playback_context"]["deliveries"] = {"original_http": dict(d["original_http"], enabled=True)}
-    r = await silo.call(s, "POST", "playback/start", json_body=body, timeout=60)
-    decision = r.json()
+    inst, choice = await silo.installation_id(s), await gw.pick(s, file_id)
+    # The client already chose to play this file as is (or only wants its subtitles),
+    # so declare every codec: only the original's bytes are served.
+    platform = "chromecast" if _platform(request) == "chromecast" else "ios"
+
+    def body_for(derive: bool) -> dict:
+        body = start_body(request, s, inst, {"file_id": str(file_id)}, choice, platform, derive)
+        if platform == "ios" and not request.query_params.get("clientCapabilities"):
+            p = _PLATFORM_DEFAULTS["ios"]
+            body["client_capabilities"].update(codecs_video=p["video"], codecs_audio=p["audio"],
+                                               containers=p["containers"],
+                                               codecs_video_hardware=["h264", "hevc"])
+            o = body["client_playback_context"]["deliveries"]["original_http"]
+            o.update(video_codecs=p["video"], audio_decode_codecs=p["audio"], containers=p["containers"])
+        body["start_position"] = 0.0
+        body.pop("subtitle_track_index", None)
+        d = body["client_playback_context"]["deliveries"]
+        body["client_playback_context"]["deliveries"] = {"original_http": dict(d["original_http"], enabled=True)}
+        return body
+    decision = await _silo_start(request, s, body_for)
     if decision.get("outcome") != "playable":
         term = decision.get("terminal") or {}
         raise HTTPException(409, term.get("message") or "Silo will not serve this file directly")
@@ -614,7 +732,7 @@ async def _start_file(request: Request, s: silo.SiloSession, file_id: str) -> Pl
     play = Play(key, s, silo.token_from(request) or "", gw.file_items.get(str(file_id), ""),
                 file_id, decision, "")
     _plays[key] = play
-    _ensure_reaper()
+    await _persist(play)
     log.info("Silo play %s: file %s -> %s", key, file_id, play.delivery)
     return play
 
@@ -630,10 +748,12 @@ async def _progress(s: silo.SiloSession, play: Play, position: float, paused: bo
                             json_body={"installation_id": await silo.installation_id(s),
                                        "sequence": play.sequence, "position": round(position, 3),
                                        "is_paused": paused}, ok=(200,))
+        await _save_progress(play)
         return r.json()
     except HTTPException as e:
         if e.status_code in (404, 410):
             play.stopped = True
+            await _forget(play.key)
             return {"ended": True, "status": e.status_code, "detail": e.detail}
         raise
 
@@ -643,6 +763,7 @@ async def stop_play(s: silo.SiloSession, play: Play, position: Optional[float] =
         play.stopped = True
         return
     play.stopped = True
+    await _forget(play.key)
     body = {"installation_id": await silo.installation_id(s), "stop_id": str(uuid.uuid4())}
     pos = play.position if position is None else position
     if play.sequence or position is not None:
@@ -664,6 +785,7 @@ def _ms(v) -> Optional[float]:
 @router.api_route("/:/timeline", methods=["GET", "POST"])
 async def timeline(request: Request):
     s = await silo.require_session(request)
+    await _ensure_loaded()
     q = request.query_params
     rk = q.get("ratingKey") or ""
     if not rk and (q.get("key") or "").startswith("/library/metadata/"):
@@ -693,6 +815,7 @@ async def timeline(request: Request):
 @router.get("/video/:/transcode/universal/ping")
 async def ping(request: Request):
     s = await silo.require_session(request)
+    await _ensure_loaded()
     play = _plays.get(request.query_params.get("session") or "")
     if play and play.identity == s.identity and not play.stopped:
         await _progress(s, play, play.position, paused=True)
@@ -702,6 +825,7 @@ async def ping(request: Request):
 @router.get("/video/:/transcode/universal/stop")
 async def stop(request: Request):
     s = await silo.require_session(request)
+    await _ensure_loaded()
     play = _plays.get(request.query_params.get("session") or "")
     if play and play.identity == s.identity:
         await stop_play(s, play)
@@ -723,11 +847,55 @@ def _with_ext(url: str, ext: str) -> str:
     return path + sep + query
 
 
+_SUB_TYPES = {"srt": "application/x-subrip; charset=utf-8", "vtt": "text/vtt; charset=utf-8",
+              "ass": "text/x-ssa; charset=utf-8"}
+
+
+def vtt_to_srt(text: str) -> str:
+    """A WebVTT document as SubRip: numbered cues, comma decimals, no header,
+    styles or notes, cue tags stripped."""
+    cues = []
+    for block in re.split(r"\r?\n\r?\n+", text.replace("\ufeff", "")):
+        lines = [ln for ln in block.strip().splitlines()]
+        idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+        if idx is None:
+            continue
+        start, _, end = lines[idx].partition("-->")
+        end = end.strip().split(" ")[0]
+
+        def ts(t: str) -> str:
+            t = t.strip()
+            if t.count(":") == 1:
+                t = "00:" + t
+            hms, _, ms = t.partition(".")
+            return f"{hms},{(ms + '000')[:3]}"
+        body = [re.sub(r"</?(c|v|i|b|u|ruby|rt|lang)[^>]*>", lambda m: m.group(0) if m.group(1) in "ibu" else "", ln)
+                for ln in lines[idx + 1:]]
+        cues.append(f"{len(cues) + 1}\n{ts(start)} --> {ts(end)}\n" + "\n".join(body))
+    return "\n\n".join(cues) + "\n"
+
+
+def _subtitle_response(content: bytes, ext: Optional[str]) -> Response:
+    """Answer in the asked format, labelled for what it is."""
+    text = content.decode("utf-8", "replace")
+    is_vtt = text.lstrip("\ufeff").startswith("WEBVTT")
+    if ext == "srt" and is_vtt:
+        text, kind = vtt_to_srt(text), "srt"
+    elif is_vtt:
+        kind = "vtt"
+    elif re.search(r"^\[Script Info\]", text, re.M):
+        kind = "ass"
+    else:
+        kind = "srt"
+    return Response(content=text.encode("utf-8"), media_type=_SUB_TYPES[kind])
+
+
 @router.get("/library/streams/{stream}")
 async def subtitle_stream(stream: str, request: Request):
     """A whole subtitle track (sidecar or embedded), times from the file start.
     ``.srt``/``.vtt``/``.ass`` on the path or ``format=webvtt|ass|srt`` picks the format."""
     s = await silo.require_session(request)
+    await _ensure_loaded()
     sid, _, ext = stream.partition(".")
     d = await gw.decode_stream(sid)
     if not d or d[1] != "subtitle":
@@ -749,13 +917,16 @@ async def subtitle_stream(stream: str, request: Request):
                 raise HTTPException(415, "ASS output needs an ASS/SSA source")
             url = _with_ext(url, ext)
         r = await http_client().get(silo.api_url(url), headers=s.headers(), timeout=60)
+        if r.status_code == 503:
+            # Silo extracts a few tracks at a time: tell the client when to retry.
+            return Response("Subtitle is being prepared; retry shortly", status_code=503,
+                            headers={"Retry-After": r.headers.get("retry-after") or "2"})
         if r.status_code != 200:
             raise HTTPException(502 if r.status_code >= 500 else r.status_code, "Subtitle unavailable")
-        ctype = r.headers.get("content-type") or "text/plain; charset=utf-8"
-        return Response(content=r.content, media_type=ctype)
+        return _subtitle_response(r.content, ext)
     finally:
         if temp is not None:
-            asyncio.create_task(stop_play(s, temp))
+            await stop_play(s, temp)  # Silo limits concurrent sessions: end it now
 
 
 # ---------- play queues ----------

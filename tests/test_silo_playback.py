@@ -45,6 +45,7 @@ def plan(delivery="server_remux_hls", protocol="hls", url=HLS_URL, transformatio
 async def _session():
     await make_session()
     pb._plays.clear()
+    pb._loaded = False
     gw.file_items.clear()
 
 
@@ -94,7 +95,8 @@ async def test_derived_and_passed_through_capabilities():
         await ac.get("/silo/video/:/transcode/universal/decision",
                      params=_q(session="s2", clientCapabilities=json.dumps(caps), **{"X-Plex-Platform": "Chromecast"}))
         await ac.get("/silo/video/:/transcode/universal/decision",
-                     params=_q(session="s3", clientCapabilities="{bad", **{"X-Plex-Platform": "Generic"}))
+                     params=_q(session="s3", clientCapabilities="{bad", **{"X-Plex-Platform": "Generic"}),
+                     headers={"X-Plex-Platform": "iOS"})
     android, cast, ios = _body(start, 0), _body(start, 1), _body(start, 2)
     assert android["client_capabilities"]["codecs_video"] == ["h264"]
     assert android["client_capabilities"]["max_resolution"] == "720p"
@@ -154,9 +156,10 @@ async def test_ios_never_gets_progressive_and_reuses_session_for_m3u8():
     start = _start_route(plan())
     respx.get(f"http://silo.test{HLS_URL}").mock(return_value=httpx.Response(200, text="#EXTM3U\n"))
     q = _q(protocol="http", **{"X-Plex-Platform": "Generic"})
+    ios = {"X-Plex-Platform": "iOS"}
     async with client_for(pb.router) as ac:
-        d = await ac.get("/silo/video/:/transcode/universal/decision", params=q)
-        m = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=dict(q, protocol="hls"))
+        d = await ac.get("/silo/video/:/transcode/universal/decision", params=q, headers=ios)
+        m = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=dict(q, protocol="hls"), headers=ios)
     assert "progressive" not in _body(start)["client_playback_context"]["deliveries"]
     assert start.call_count == 1
     assert d.json()["MediaContainer"]["Metadata"][0]["Media"][0]["protocol"] == "hls"
@@ -302,7 +305,8 @@ async def test_start_m3u8_rewrites_playlist_and_proxies_segments():
     assert got.content == b"seg" and got.headers["content-type"] == "video/iso.segment"
     assert "X-Plex-Token" not in str(seg.calls[0].request.url)
     assert sub_pl.status_code == 200 and "#EXTM3U" in sub_pl.text
-    assert anon.status_code == 401 and foreign.status_code == 403 and unknown.status_code == 404
+    assert anon.status_code == 401 and foreign.status_code == 403
+    assert unknown.status_code == 410 and unknown.json()["error"] == "playback_session_ended"
 
 
 @respx.mock
@@ -367,6 +371,7 @@ async def test_direct_play_refused_or_upstream_error():
         r = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN, "ratingKey": RK})
     assert r.status_code == 409 and refused.status_code == 409 and bad.status_code == 404
     pb._plays.clear()
+    pb._loaded = False
     _start_route(plan(delivery="original_http", protocol="http_progressive", url=f"/api/v2/stream/{SID}?st=x"))
     route = respx.get(f"http://silo.test/api/v2/stream/{SID}")
     route.mock(return_value=httpx.Response(410, text="ended"))
@@ -374,7 +379,8 @@ async def test_direct_play_refused_or_upstream_error():
         gone = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN, "ratingKey": RK})
         route.mock(side_effect=httpx.ConnectError("x"))
         down = await ac.get("/silo/library/parts/42/file.mkv", params={"X-Plex-Token": TOKEN})
-    assert gone.status_code == 404 and down.status_code == 502
+    assert gone.status_code == 410 and gone.json()["error"] == "playback_session_ended"
+    assert down.status_code == 502
 
 
 # ---------- timeline, ping, stop ----------
@@ -464,7 +470,8 @@ async def test_timeline_without_time_or_play():
 @respx.mock
 async def test_subtitle_stream_from_a_temporary_session():
     _item()
-    start = _start_route(plan(delivery="original_http", protocol="http_progressive", url=f"/api/v2/stream/{SID}?st=x"))
+    start = respx.post(f"{SILO}/playback/start").mock(return_value=httpx.Response(201, json=plan(
+        delivery="original_http", protocol="http_progressive", url=f"/api/v2/stream/{SID}?st=x")))
     vtt = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/2.vtt").mock(
         return_value=httpx.Response(200, text="WEBVTT\n", headers={"content-type": "text/vtt"}))
     srt = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/0.srt").mock(
@@ -480,19 +487,27 @@ async def test_subtitle_stream_from_a_temporary_session():
     assert vtt.calls[0].request.url.params["embedded_stream_index"] == "4"
     assert b.text == "1\n" and srt.called
     assert burn.status_code == 415 and ass.status_code == 415 and audio.status_code == 404
-    assert start.call_count == 1  # later requests reuse the live session
-    assert pb._latest(f"silo:7:{PROFILE}", file_id="42") is not None or stop.called
+    # Each standalone fetch opens a short session and ends it at once (Silo limits sessions).
+    assert start.call_count == stop.call_count == 5 - 1  # the audio stream id never starts one
+    assert pb._latest(f"silo:7:{PROFILE}", file_id="42") is None
 
 
 @respx.mock
-async def test_subtitle_upstream_error():
+async def test_subtitle_upstream_busy_and_errors():
     _item()
     _start_route(plan())
-    respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/2.vtt").mock(return_value=httpx.Response(503))
+    route = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/2.vtt")
     async with client_for(pb.router) as ac:
         await _play(ac)
-        r = await ac.get("/silo/library/streams/42202", params={"X-Plex-Token": TOKEN})
-    assert r.status_code == 502
+        route.mock(return_value=httpx.Response(503, headers={"retry-after": "5"}))
+        busy = await ac.get("/silo/library/streams/42202", params={"X-Plex-Token": TOKEN})
+        route.mock(return_value=httpx.Response(503))
+        busy2 = await ac.get("/silo/library/streams/42202", params={"X-Plex-Token": TOKEN})
+        route.mock(return_value=httpx.Response(500))
+        broken = await ac.get("/silo/library/streams/42202", params={"X-Plex-Token": TOKEN})
+    assert busy.status_code == 503 and busy.headers["retry-after"] == "5"
+    assert busy2.headers["retry-after"] == "2"
+    assert broken.status_code == 502
 
 
 # ---------- play queues ----------
@@ -554,7 +569,7 @@ async def test_new_decision_replaces_same_playback_session_and_idle_reaper():
         await _play(ac, session="c")
     import time as _t
     assert await pb.reap_idle(_t.time() + 10) == 0
-    pb._plays["c"].token = "psg_gone"  # its owner signed out meanwhile
+    pb._plays["c"].token_hash = "gone"  # its owner signed out meanwhile
     assert await pb.reap_idle(_t.time() + pb.IDLE_STOP + 5) == 2
     assert stop.call_count == 2 and pb._plays == {}
 
@@ -587,3 +602,90 @@ async def test_play_queue_and_picks_persist_and_expire():
         await db.close()
     await gw.set_pick(s, "2", {"subtitle": -1})
     assert await gw.picks_for(s) == {"2": (None, -1)}
+
+
+
+def test_platform_derivation():
+    from starlette.requests import Request
+
+    def req(query="", headers=()):
+        return Request({"type": "http", "query_string": query.encode(),
+                        "headers": [(k.lower().encode(), v.encode()) for k, v in headers]})
+    assert pb._platform(req("X-Plex-Platform=Generic")) == "generic"
+    assert pb._platform(req("X-Plex-Platform=Generic", [("X-Plex-Platform", "Android")])) == "android"
+    assert pb._platform(req("X-Plex-Platform=Generic", [("X-Plex-Platform", "iOS")])) == "ios"
+    assert pb._platform(req("X-Plex-Product=Poptonium%20Cast")) == "chromecast"
+    caps, plat = pb.client_capabilities(req("X-Plex-Platform=Generic"))
+    assert caps["codecs_video"] == ["h264"] and caps["codecs_audio"] == ["aac"]
+    assert caps["containers"] == ["mp4", "ts", "hls"] and caps["hdr"] is False
+
+
+@respx.mock
+async def test_refused_client_capabilities_fall_back_to_derived():
+    _item()
+    start = respx.post(f"{SILO}/playback/start").mock(side_effect=[
+        httpx.Response(422, json={"detail": "validation failed"}), httpx.Response(201, json=plan())])
+    caps = {"codecs_video": ["h264"], "bogus": True}
+    async with client_for(pb.router) as ac:
+        r = await ac.get("/silo/video/:/transcode/universal/decision",
+                         params=_q(clientCapabilities=json.dumps(caps), **{"X-Plex-Platform": "Android"}))
+    assert r.status_code == 200 and start.call_count == 2
+    assert _body(start, 0)["client_capabilities"] == caps
+    assert _body(start, 1)["client_capabilities"]["video_evidence"] == "declared"
+    respx.post(f"{SILO}/playback/start").mock(return_value=httpx.Response(422, json={"detail": "bad body"}))
+    async with client_for(pb.router) as ac:
+        plain = await ac.get("/silo/video/:/transcode/universal/decision", params=_q(session="s2"))
+    assert plain.status_code == 422  # not ours to fix without client capabilities
+
+
+def test_vtt_to_srt():
+    vtt = ("WEBVTT\n\nNOTE hi\n\n1\n00:00.718 --> 00:02.637 align:start\n<c.x>Hello</c> <i>there</i>\n\n"
+           "01:02:03.5 --> 01:02:04.250\nBye\n")
+    assert pb.vtt_to_srt(vtt) == ("1\n00:00:00,718 --> 00:00:02,637\nHello <i>there</i>\n\n"
+                                   "2\n01:02:03,500 --> 01:02:04,250\nBye\n")
+
+
+@respx.mock
+async def test_srt_requests_get_srt_labelled_correctly():
+    _item()
+    _start_route(plan())
+    srt = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/0.srt").mock(
+        return_value=httpx.Response(200, text="WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n", headers={"content-type": "text/vtt"}))
+    real = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/2.srt").mock(
+        return_value=httpx.Response(200, text="1\n00:00:01,000 --> 00:00:02,000\nHi\n"))
+    ass = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/2.vtt").mock(
+        return_value=httpx.Response(200, text="[Script Info]\nTitle: x\n"))
+    async with client_for(pb.router) as ac:
+        await _play(ac)
+        a = await ac.get("/silo/library/streams/42200.srt", params={"X-Plex-Token": TOKEN})
+        b = await ac.get("/silo/library/streams/42202", params={"format": "srt", "X-Plex-Token": TOKEN})
+        c = await ac.get("/silo/library/streams/42202", params={"X-Plex-Token": TOKEN})
+    assert a.headers["content-type"].startswith("application/x-subrip") and a.text.startswith("1\n00:00:01,000")
+    assert b.headers["content-type"].startswith("application/x-subrip") and real.called and srt.called
+    assert c.headers["content-type"].startswith("text/x-ssa") and ass.called
+
+
+@respx.mock
+async def test_live_plays_survive_a_restart():
+    """The play map is in SQLite: after a restart (memory gone) segments still
+    flow, timeline still reports, and the reaper still knows the owner."""
+    _item()
+    _start_route(plan())
+    base = f"http://silo.test/api/v2/playback/transcode/{SID}/st/TOKEN"
+    respx.get(f"{base}/segment/seg_00176.ts").mock(return_value=httpx.Response(200, content=b"ts"))
+    prog = respx.post(f"{SILO}/playback/{SID}/progress").mock(return_value=httpx.Response(200, json={}))
+    async with client_for(pb.router) as ac:
+        await _play(ac)
+        pb._plays.clear()
+        pb._loaded = False  # a fresh process
+        seg = await ac.get(f"/silo/hls/s1/playback/transcode/{SID}/st/TOKEN/segment/seg_00176.ts",
+                           params={"X-Plex-Token": TOKEN})
+        await ac.get("/silo/:/timeline", params={"ratingKey": RK, "state": "playing", "time": 700000,
+                                                 "X-Plex-Token": TOKEN})
+        pb._plays.clear()
+        pb._loaded = False
+        await ac.get("/silo/:/timeline", params={"ratingKey": RK, "state": "playing", "time": 710000,
+                                                 "X-Plex-Token": TOKEN})
+    assert seg.content == b"ts"
+    assert [json.loads(c.request.content)["sequence"] for c in prog.calls] == [1, 2]  # sequence kept
+    assert pb._plays["s1"].token_hash == silo._digest(TOKEN)

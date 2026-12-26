@@ -58,14 +58,21 @@ timeline. Silo has no progressive transcode: a re-encode is always HLS. The `ses
 reuses it.
 
 Client capabilities come from `clientCapabilities` (Silo's ClientCodecCapabilitiesV3 JSON,
-passed through) or are derived from `X-Plex-Client-Profile-Extra`, `X-Plex-Platform`,
+passed through; when Silo refuses it the gateway logs that and uses derived ones) or are
+derived from `X-Plex-Client-Profile-Extra`, `X-Plex-Platform` (query and header),
 `directPlay`, `directStream`, `directStreamAudio`, `maxVideoBitrate` and
-`videoResolution`. Stream choices come from `PUT /library/parts/{id}`; `subtitles=burn`
+`videoResolution`. A platform the gateway can't tell (only `Generic`) gets a conservative
+default: H.264, AAC, mp4/ts/hls. Stream choices come from `PUT /library/parts/{id}`; `subtitles=burn`
 burns image subtitles in.
 
 All media flows through the gateway. Playlists are rewritten so every URI is a gateway
-URL carrying `X-Plex-Token`. Whole subtitle tracks: `GET /library/streams/{id}` with
-`.srt`/`.vtt`/`.ass` or `format=`. `/:/timeline` reports progress and stops the session on
+URL carrying `X-Plex-Token`. Live sessions are kept in SQLite, so a backend restart does not
+break a running stream. Media of a session that no longer runs answers **410** with
+`{"error": "playback_session_ended"}`: start a new decision at the current position.
+
+Whole subtitle tracks: `GET /library/streams/{id}` with `.srt`/`.vtt`/`.ass` or `format=`
+(`srt`, `webvtt`, `ass`), labelled with the matching content type. While Silo is still
+extracting a track it answers **503** with `Retry-After`. `/:/timeline` reports progress and stops the session on
 `state=stopped`; sessions also stop on `.../stop`, when a new decision replaces them, and
 after 5 idle minutes.
 

@@ -165,6 +165,10 @@ async def startup():
     scheduler_mod.scheduler = AsyncIOScheduler()
     scheduler_mod.scheduler.add_job(refresh_popular_items, "cron", hour=3, minute=0,
                                     id="popular_refresh", name="Popular items refresh")
+    if silo.configured():
+        # Stop Silo playback sessions nobody uses any more (Silo limits transcodes).
+        scheduler_mod.scheduler.add_job(silo_playback.reap_idle, "interval", seconds=60,
+                                        id="silo_reaper", name="Silo idle playback cleanup")
     scheduler_mod.scheduler.start()
     # Nightly library-ratings sync per config.
     schedule_library_sync(await get_ratings_sync_config())
