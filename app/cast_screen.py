@@ -9,7 +9,9 @@ as "Spotlight": one title at a time over its backdrop, with a poster rail that s
 through each section in turn. "Who's watching" becomes a live pill.
 
 `/cast/screen` is read-only and unauthenticated like `/sections/resolved`; artwork paths are
-Plex-relative and fetched by the receiver with its own token. The layout is edited through
+Plex-relative and fetched by the receiver with its own token. With ``server=silo`` and a
+Silo gateway token the rows are resolved from Silo as that profile (artwork paths are then
+relative to the gateway). The layout is edited through
 the admin-only `/cast/screen/config`.
 """
 
@@ -18,9 +20,10 @@ import json
 import time
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from . import silo
 from .auth import require_admin
 from .db import get_db, meta_get, meta_set
 from .ratings import get_rating_config
@@ -158,9 +161,9 @@ async def _resolve_row(row: dict, sections: dict[int, dict]) -> Optional[dict]:
             "type": resolved["type"], "style": resolved["style"], "items": [_trim(it) for it in items]}
 
 
-async def _cached_row(row: dict, sections: dict[int, dict]) -> Optional[dict]:
+async def _cached_row(row: dict, sections: dict[int, dict], scope: str = "") -> Optional[dict]:
     live = row.get("source") == "section" and (sections.get(row.get("id") or -1) or {}).get("type") == "sessions"
-    key = json.dumps(row, sort_keys=True)
+    key = scope + json.dumps(row, sort_keys=True)
     hit = _rows_cache.get(key)
     if hit and hit[0] > time.time():
         return hit[1]
@@ -175,13 +178,21 @@ def _clear_caches() -> None:
 
 
 @router.get("/cast/screen")
-async def cast_screen():
+async def cast_screen(request: Request):
+    scope = ""
+    token = request.headers.get("X-Plex-Token") or request.query_params.get("X-Plex-Token")
+    if request.query_params.get("server") == "silo" or silo.is_gateway_token(token):
+        session = await silo.session_for(token)
+        if session is None:
+            raise HTTPException(401, "A Silo gateway token is required")
+        silo.CALLER.set(session)
+        scope = session.identity + ":"
     rows = await get_config()
-    key = json.dumps(rows)
+    key = scope + json.dumps(rows)
     if _cache["key"] == key and _cache["expiry"] > time.time():
         return _cache["payload"]
     sections = await _section_rows()
-    resolved = await asyncio.gather(*[_cached_row(r, sections) for r in rows])
+    resolved = await asyncio.gather(*[_cached_row(r, sections, scope) for r in rows])
     rcfg = await get_rating_config()
     payload = {
         "rows": [r for r in resolved if r is not None],

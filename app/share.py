@@ -12,6 +12,10 @@ Only items someone explicitly shared resolve, and only their title, synopsis and
 artwork are exposed. Artwork is served through ``/s/<slug>/<kind>.jpg`` so crawlers
 never see a Plex token. Creating a link requires a Plex token that can read the item,
 so a shared user can't publish titles from libraries they don't have.
+
+Silo users share the same way with their gateway token. The link remembers which
+gateway session made it and the page reads the item through that session, so it
+works while the sharer stays signed in to Silo.
 """
 
 import datetime
@@ -26,6 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
+from . import silo
 from .client_auth import require_plex_user_token
 from .config import log, settings
 from .db import get_db
@@ -79,7 +84,16 @@ def base_slug(m: dict) -> str:
 
 # ---------- Plex ----------
 
-async def _item_metadata(rating_key: str) -> Optional[dict]:
+async def _item_metadata(rating_key: str, silo_hash: Optional[str] = None) -> Optional[dict]:
+    if silo_hash:
+        from .silo_gateway import item_metadata
+        s = await silo.session_by_hash(silo_hash)
+        if s is None:
+            return None
+        try:
+            return await item_metadata(s, rating_key)
+        except HTTPException:
+            return None
     data = await plex_get(f"/library/metadata/{rating_key}", cache_ttl=_META_TTL)
     items = ((data or {}).get("MediaContainer") or {}).get("Metadata") or []
     return items[0] if items else None
@@ -122,9 +136,9 @@ def plex_links(rating_key: str, kind: str, machine_id: str) -> dict:
 
 
 def sharing_enabled() -> bool:
-    """Sharing needs Plex and a public address to build links on; a link derived from
-    the request would be a LAN address whenever the app is home."""
-    return plex_configured() and bool(settings.PUBLIC_URL.strip())
+    """Sharing needs a media server and a public address to build links on; a link
+    derived from the request would be a LAN address whenever the app is home."""
+    return (plex_configured() or silo.configured()) and bool(settings.PUBLIC_URL.strip())
 
 
 def public_base() -> str:
@@ -138,11 +152,17 @@ async def create_share(body: ShareRequest, token: str = Depends(require_plex_use
     if not sharing_enabled():
         raise HTTPException(503, "Sharing is off: set this server's public URL in the admin")
     rating_key = body.rating_key.strip()
-    if not rating_key.isdigit():
+    silo_hash = None
+    if silo.is_gateway_token(token):
+        session = await silo.session_for(token)
+        silo_hash = session.token_hash if session else None
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", rating_key):
+            raise HTTPException(400, "rating_key must be a Silo content id")
+    elif not rating_key.isdigit():
         raise HTTPException(400, "rating_key must be a Plex ratingKey")
-    if not await _caller_can_read(rating_key, token):
+    elif not await _caller_can_read(rating_key, token):
         raise HTTPException(404, "Item not found")
-    m = await _item_metadata(rating_key)
+    m = await _item_metadata(rating_key, silo_hash)
     if not m or m.get("type") not in ("movie", "show", "episode"):
         raise HTTPException(404, "Only movies, shows and episodes can be shared")
 
@@ -152,6 +172,9 @@ async def create_share(body: ShareRequest, token: str = Depends(require_plex_use
         row = await cursor.fetchone()
         if row:
             slug = row["slug"]
+            if silo_hash:  # keep the link readable through the newest sharer
+                await db.execute("UPDATE shares SET silo_session = ? WHERE slug = ?", (silo_hash, slug))
+                await db.commit()
         else:
             base = base_slug(m)
             slug, n = base, 2
@@ -161,8 +184,8 @@ async def create_share(body: ShareRequest, token: str = Depends(require_plex_use
                     break
                 slug, n = f"{base}-{n}", n + 1
             await db.execute(
-                "INSERT INTO shares (slug, rating_key, created_at) VALUES (?, ?, ?)",
-                (slug, rating_key, time.time()),
+                "INSERT INTO shares (slug, rating_key, created_at, silo_session) VALUES (?, ?, ?, ?)",
+                (slug, rating_key, time.time(), silo_hash),
             )
             await db.commit()
     finally:
@@ -179,15 +202,17 @@ async def _shared_item(slug: str) -> tuple[str, dict]:
         raise HTTPException(404, "Not found")
     db = await get_db()
     try:
-        cursor = await db.execute("SELECT rating_key FROM shares WHERE slug = ?", (slug,))
+        cursor = await db.execute("SELECT rating_key, silo_session FROM shares WHERE slug = ?", (slug,))
         row = await cursor.fetchone()
     finally:
         await db.close()
     if not row:
         raise HTTPException(404, "Not found")
-    m = await _item_metadata(row["rating_key"])
+    m = await _item_metadata(row["rating_key"], row["silo_session"])
     if not m:
         raise HTTPException(404, "Not found")
+    if row["silo_session"]:
+        m["_silo_session"] = row["silo_session"]
     return row["rating_key"], m
 
 
@@ -250,12 +275,14 @@ def _truncate(text: str, limit: int) -> str:
 
 @router.get("/s/{slug}/{kind}.jpg")
 async def share_image(slug: str, kind: str):
-    if kind not in _IMAGE_SIZES or not plex_configured():
+    if kind not in _IMAGE_SIZES or not sharing_enabled():
         raise HTTPException(404, "Not found")
     _, m = await _shared_item(slug)
     path = _artwork_path(m, kind)
     if not path:
         raise HTTPException(404, "No artwork")
+    if m.get("_silo_session"):
+        return await _silo_artwork(path)
     width, height = _IMAGE_SIZES[kind]
     query = urlencode({"width": width, "height": height, "minSize": 1, "upscale": 1, "url": path})
     try:
@@ -276,6 +303,21 @@ async def share_image(slug: str, kind: str):
     )
 
 
+async def _silo_artwork(path: str) -> Response:
+    """A Silo item's artwork (gateway ``/art/...`` path; Silo signs these URLs)."""
+    if not path.startswith("/art/"):
+        raise HTTPException(404, "No artwork")
+    try:
+        resp = await http_client().get(silo.api_url("artwork/" + path[len("/art/"):]), timeout=20)
+    except Exception as e:
+        log.warning("Share artwork %s failed: %s", path, e)
+        raise HTTPException(502, "Artwork unavailable")
+    if resp.status_code != 200:
+        raise HTTPException(502, "Artwork unavailable")
+    return Response(content=resp.content, media_type=resp.headers.get("content-type", "image/webp"),
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
 @router.get("/s/{slug}", response_class=HTMLResponse)
 async def share_page(slug: str):
     try:
@@ -284,11 +326,12 @@ async def share_page(slug: str):
         return HTMLResponse(_not_found_page(), status_code=404)
     # Episodes often list only guest stars: show the series' cast when they list none.
     show = None
+    silo_hash = m.get("_silo_session")
     if m.get("type") == "episode" and not m.get("Role") and m.get("grandparentRatingKey"):
-        show = await _item_metadata(str(m["grandparentRatingKey"]))
+        show = await _item_metadata(str(m["grandparentRatingKey"]), silo_hash)
     return HTMLResponse(
         render_share_page(m, rating_key, f"{public_base()}/s/{slug}",
-                          machine_id=await plex_machine_id(),
+                          machine_id=None if silo_hash else await plex_machine_id(),
                           cast=(show or m).get("Role") or []),
         headers={"Cache-Control": "public, max-age=300"},
     )

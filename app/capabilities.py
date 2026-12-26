@@ -83,6 +83,6 @@ async def _silo_caps() -> dict:
         "server_id": info.get("server_id"),
         "server_name": info.get("server_name"),
         "gateway_path": "/silo",
-        "unsupported": ["cast_audio", "opensubtitles", "poster_upload", "collections_edit",
+        "unsupported": ["cast_audio", "cast_subtitles", "opensubtitles", "poster_upload", "collections_edit",
                         "plex_home_users"],
     }

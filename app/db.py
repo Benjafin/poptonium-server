@@ -115,6 +115,10 @@ async def get_db() -> aiosqlite.Connection:
             created_at REAL
         )
     """)
+    # Migrate: shares made by Silo users remember the gateway session that reads them.
+    cursor = await db.execute("PRAGMA table_info(shares)")
+    if "silo_session" not in {r[1] for r in await cursor.fetchall()}:
+        await db.execute("ALTER TABLE shares ADD COLUMN silo_session TEXT")
     # Migrate: add sections.position for existing DBs (placement relative to the
     # built-in All/Movies/TV shelves).
     cursor = await db.execute("PRAGMA table_info(sections)")

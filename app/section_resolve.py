@@ -23,9 +23,10 @@ from .config import (
     section_min_version,
     settings,
 )
+from . import silo
 from .plex import (
     map_plex_item,
-    plex_get,
+    plex_get as _plex_get,
     plex_image,
     SECTION_CACHE_TTL,
     tmdb_from_metadata,
@@ -40,6 +41,15 @@ from .ratings import (
     rank_score,
     ratings_for_tmdb,
 )
+
+
+async def plex_get(path: str, params: dict | None = None, cache_ttl: float = 0) -> dict | None:
+    """Plex GET, or the Silo gateway's answer when resolving for a Silo caller."""
+    caller = silo.CALLER.get()
+    if caller is not None:
+        from .silo_gateway import plex_get_as
+        return await plex_get_as(caller, path, params)
+    return await _plex_get(path, params, cache_ttl)
 
 
 async def map_with_ratings(items: list[dict], rcfg: Optional[dict] = None) -> list[dict]:
@@ -213,7 +223,8 @@ _library_map_cache: dict = {"ts": 0.0, "map": {}, "types": {}}
 
 async def _library_title_map() -> dict:
     """Plex library section key -> display title (e.g. "1" -> "Films"), cached ~1h."""
-    if _library_map_cache["ts"] > time.time() and _library_map_cache["map"]:
+    silo_caller = silo.CALLER.get() is not None
+    if not silo_caller and _library_map_cache["ts"] > time.time() and _library_map_cache["map"]:
         return _library_map_cache["map"]
     data = await plex_get("/library/sections")
     out: dict = {}
@@ -223,6 +234,9 @@ async def _library_title_map() -> dict:
         if key is not None:
             out[str(key)] = d.get("title") or ""
             types[str(key)] = d.get("type") or ""
+    if silo_caller:
+        _library_map_cache["silo_types"] = types
+        return out
     if out:
         _library_map_cache.update(ts=time.time() + 3600, map=out, types=types)
     return out
@@ -231,6 +245,8 @@ async def _library_title_map() -> dict:
 async def _library_type_map() -> dict:
     """Plex library section key -> type ("movie" / "show"), shares the title cache."""
     await _library_title_map()
+    if silo.CALLER.get() is not None:
+        return _library_map_cache.get("silo_types") or {}
     return _library_map_cache.get("types") or {}
 
 

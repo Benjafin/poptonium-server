@@ -12,6 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from . import silo
 from .auth import require_admin
 from .config import SECTION_SCHEMA_VERSION, degrade_config, section_min_version
 from .db import get_db
@@ -102,6 +103,13 @@ async def resolved_sections(request: Request):
         rows = await cursor.fetchall()
     finally:
         await db.close()
+    token = (request.headers.get("X-Plex-Token") or request.query_params.get("X-Plex-Token"))
+    if silo.is_gateway_token(token):
+        # A Silo caller: resolve through the gateway, as their profile.
+        session = await silo.session_for(token)
+        if session is None:
+            raise HTTPException(401, "Sign in to Silo again")
+        silo.CALLER.set(session)
     sections = await asyncio.gather(*[resolve_section(r, client_schema) for r in rows])
     return {"sections": list(sections)}
 

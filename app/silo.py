@@ -201,6 +201,18 @@ async def session_for(token: Optional[str]) -> Optional[SiloSession]:
     return s
 
 
+async def session_by_hash(token_hash: str) -> Optional[SiloSession]:
+    """A live session by its stored token hash (for links made by a signed-in user)."""
+    if not configured() or not token_hash:
+        return None
+    s = await _load(token_hash)
+    if s is None:
+        return None
+    if s.access_expiry <= time.time() + _REFRESH_MARGIN and not await _refresh(s):
+        return None
+    return s
+
+
 def token_from(request: Request) -> Optional[str]:
     return (request.headers.get("X-Plex-Token")
             or request.query_params.get("X-Plex-Token")
