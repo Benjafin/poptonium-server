@@ -68,7 +68,9 @@ burns image subtitles in.
 All media flows through the gateway. Playlists are rewritten so every URI is a gateway
 URL carrying `X-Plex-Token`. Live sessions are kept in SQLite, so a backend restart does not
 break a running stream. Media of a session that no longer runs answers **410** with
-`{"error": "playback_session_ended"}`: start a new decision at the current position.
+`{"error": "playback_session_ended"}`: segments, `start`, `start.m3u8` (also when Silo
+ended the session itself) and the start URL of a stopped session. A new session takes a new
+decision at the current position.
 
 Whole subtitle tracks: `GET /library/streams/{id}` with `.srt`/`.vtt`/`.ass` or `format=`
 (`srt`, `webvtt`, `ass`), labelled with the matching content type. While Silo is still

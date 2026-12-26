@@ -51,7 +51,7 @@ def _reset_caches():
     silo_gateway._list_cache.clear()
     import sqlite3
     con = sqlite3.connect(os.environ["DB_PATH"])
-    for table in ("silo_picks", "silo_play_queues", "silo_plays"):
+    for table in ("silo_picks", "silo_play_queues", "silo_plays", "silo_ended"):
         con.execute(f"DROP TABLE IF EXISTS {table}")
     con.commit()
     con.close()

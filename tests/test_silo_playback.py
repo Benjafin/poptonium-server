@@ -310,13 +310,62 @@ async def test_start_m3u8_rewrites_playlist_and_proxies_segments():
 
 
 @respx.mock
-async def test_playlist_failure_maps_to_404():
+async def test_playlist_of_an_ended_session_is_410():
+    """Silo ended the session upstream: start.m3u8 answers 410 like other media,
+    and asking again does not open a new Silo session."""
     _item()
-    _start_route(plan())
-    respx.get(f"http://silo.test{HLS_URL}").mock(return_value=httpx.Response(410))
+    start = _start_route(plan())
+    pl = respx.get(f"http://silo.test{HLS_URL}")
     async with client_for(pb.router) as ac:
+        pl.mock(return_value=httpx.Response(404, json={"type": "not_found"}))
         r = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=_q())
-    assert r.status_code == 404
+        again = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=_q())
+    assert r.status_code == 410 and r.json()["error"] == "playback_session_ended"
+    assert again.status_code == 410 and start.call_count == 1
+    pb._plays.clear()
+    pb._loaded = False
+    _start_route(plan())
+    async with client_for(pb.router) as ac:
+        pl.mock(return_value=httpx.Response(410))
+        gone = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=_q(session="s7"))
+        pl.mock(return_value=httpx.Response(500))
+        await ac.get("/silo/video/:/transcode/universal/decision", params=_q(session="s8"))
+        broken = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=_q(session="s8"))
+    assert gone.status_code == 410 and broken.status_code == 502
+
+
+@respx.mock
+async def test_start_url_of_a_stopped_session_is_410_until_a_new_decision():
+    _item()
+    start = _start_route(plan(), plan())
+    respx.delete(f"{SILO}/playback/{SID}").mock(return_value=httpx.Response(200, json={}))
+    respx.get(f"http://silo.test{HLS_URL}").mock(return_value=httpx.Response(200, text="#EXTM3U\n"))
+    async with client_for(pb.router) as ac:
+        await ac.get("/silo/video/:/transcode/universal/decision", params=_q())
+        await ac.get("/silo/video/:/transcode/universal/stop", params={"session": "s1", "X-Plex-Token": TOKEN})
+        stale = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=_q())
+        pb._plays.clear()
+        pb._loaded = False  # also after a restart
+        stale2 = await ac.get("/silo/video/:/transcode/universal/start", params=_q())
+        assert start.call_count == 1
+        # A new decision (here reusing the id, at the current offset) is live again.
+        await ac.get("/silo/video/:/transcode/universal/decision", params=_q(offset=900))
+        fresh = await ac.get("/silo/video/:/transcode/universal/start.m3u8", params=_q(offset=900))
+    assert stale.status_code == 410 and stale2.status_code == 410
+    assert fresh.status_code == 200 and start.call_count == 2
+    assert _body(start, 1)["start_position"] == 900.0
+
+
+@respx.mock
+async def test_progressive_stream_of_an_ended_session_is_410():
+    _item()
+    _start_route(plan(delivery="server_remux_progressive", protocol="http_progressive",
+                      url=f"/api/v2/stream/{SID}?st=x"))
+    respx.get(f"http://silo.test/api/v2/stream/{SID}").mock(return_value=httpx.Response(404))
+    async with client_for(pb.router) as ac:
+        r = await ac.get("/silo/video/:/transcode/universal/start", params=_q(protocol="http"))
+        again = await ac.get("/silo/video/:/transcode/universal/start", params=_q(protocol="http"))
+    assert r.status_code == 410 and again.status_code == 410
 
 
 @respx.mock

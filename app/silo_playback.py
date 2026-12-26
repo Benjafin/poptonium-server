@@ -138,12 +138,40 @@ async def _save_progress(play: Play) -> None:
 
 
 async def _forget(*keys: str) -> None:
+    """Drop ended plays, remembering their keys: a start URL of an ended session must
+    not quietly open a new one (that takes a new decision at the current offset)."""
     if not keys:
         return
+    now = time.time()
     db = await _plays_db()
     try:
+        await db.execute("CREATE TABLE IF NOT EXISTS silo_ended (key TEXT PRIMARY KEY, ended_at REAL NOT NULL)")
         await db.executemany("DELETE FROM silo_plays WHERE key = ?", [(k,) for k in keys])
-        await db.execute("DELETE FROM silo_plays WHERE created_at < ?", (time.time() - _PLAY_TTL,))
+        await db.executemany("INSERT OR REPLACE INTO silo_ended (key, ended_at) VALUES (?, ?)",
+                             [(k, now) for k in keys])
+        await db.execute("DELETE FROM silo_plays WHERE created_at < ?", (now - _PLAY_TTL,))
+        await db.execute("DELETE FROM silo_ended WHERE ended_at < ?", (now - _PLAY_TTL,))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def _ended(key: str) -> bool:
+    db = await _plays_db()
+    try:
+        await db.execute("CREATE TABLE IF NOT EXISTS silo_ended (key TEXT PRIMARY KEY, ended_at REAL NOT NULL)")
+        cur = await db.execute("SELECT 1 FROM silo_ended WHERE key = ?", (key,))
+        return await cur.fetchone() is not None
+    finally:
+        await db.close()
+
+
+async def _revive(key: str) -> None:
+    """A new decision reuses an ended session id: it is live again."""
+    db = await _plays_db()
+    try:
+        await db.execute("CREATE TABLE IF NOT EXISTS silo_ended (key TEXT PRIMARY KEY, ended_at REAL NOT NULL)")
+        await db.execute("DELETE FROM silo_ended WHERE key = ?", (key,))
         await db.commit()
     finally:
         await db.close()
@@ -540,6 +568,7 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
     await gw.save_folds()
     if decision.get("outcome") == "playable":
         _plays[key] = play
+        await _revive(key)
         await _persist(play)
         log.info("Silo play %s: %s %s -> %s (%s)", key, rk, version["file_id"], play.delivery,
                  (play.plan.get("decision_reason") or ""))
@@ -567,6 +596,11 @@ def _prefix(request: Request) -> str:
 @router.get("/video/:/transcode/universal/start.mkv")
 async def start(request: Request):
     s = await silo.require_session(request)
+    await _ensure_loaded()
+    key = _session_key(request)
+    live = _plays.get(key)
+    if (live is not None and live.stopped) or (live is None and await _ended(key)):
+        return _session_ended()  # restarting takes a new decision at the current offset
     play = await _start(request, s)
     if play.silo_sid is None:
         mc = play.plex_decision["MediaContainer"]
@@ -625,8 +659,16 @@ async def _pipe(url: str, request: Request, headers: dict) -> Response:
 
 
 async def _bytes(request: Request, s: silo.SiloSession, play: Play) -> Response:
+    """The session's stream (original file or progressive remux). Silo answers 404
+    for this URL only once the session is gone, so that is an ended session too."""
     play.touch()
-    return await _pipe(silo.api_url(play.stream_url), request, s.headers())
+    resp = await _pipe(silo.api_url(play.stream_url), request, s.headers())
+    if resp.status_code in (404, 410):
+        if not play.stopped:
+            play.stopped = True
+            await _forget(play.key)
+        return _session_ended()
+    return resp
 
 
 def _rewrite_playlist(text: str, upstream: str, request: Request, play: Play) -> str:
@@ -660,8 +702,14 @@ async def _hls(request: Request, play: Play, silo_path: str) -> Response:
     s = await silo.require_session(request)
     url = silo.api_url(silo_path)
     r = await http_client().get(url, headers=s.headers(), timeout=60)
+    if r.status_code in (404, 410):
+        # Silo ended the session (stopped, expired, or ended by an admin).
+        if not play.stopped:
+            play.stopped = True
+            await _forget(play.key)
+        return _session_ended()
     if r.status_code != 200:
-        raise HTTPException(404 if r.status_code == 410 else r.status_code, "Playlist unavailable")
+        raise HTTPException(r.status_code if r.status_code < 500 else 502, "Playlist unavailable")
     body = _rewrite_playlist(r.text, url, request, play)
     return Response(content=body, media_type="application/vnd.apple.mpegurl",
                     headers={"Cache-Control": "no-cache"})
