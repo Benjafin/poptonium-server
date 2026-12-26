@@ -14,9 +14,11 @@ Ints, so once that packing would pass 2^30 the id is folded into 31 bits by hash
 and resolved through a lookup the gateway persists.
 """
 
+import re
+import time
 from datetime import datetime
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 ART_PREFIX = "/api/v2/artwork/"
 
@@ -83,6 +85,40 @@ def art_path(url: Optional[str]) -> Optional[str]:
     if url.startswith("/api/v2/"):
         return "/silo-api/" + url[len("/api/v2/"):]
     return url
+
+
+# Signed Silo artwork URLs seen while mapping: (ratingKey, field) -> {width: (url, exp)}.
+# The gateway serves stable /library/metadata/{rk}/{field}/{rev} paths from these
+# and asks Silo again only for a bigger size or once a signature runs out.
+art_seen: dict[tuple[str, str], dict[int, tuple[str, float]]] = {}
+_W_RE = re.compile(r"/(w(\d+)|original)\.([0-9a-f]{6,})")
+
+
+def art_width(url: str) -> int:
+    m = _W_RE.search(url or "")
+    if not m:
+        return 0
+    return 100000 if m.group(1) == "original" else int(m.group(2))
+
+
+def art_ref(url: Optional[str], rating_key, field: str) -> Optional[str]:
+    """A stable gateway path for one artwork slot of an item, remembering the
+    signed Silo URL it currently stands for."""
+    if not url:
+        return None
+    if not rating_key or not (url.startswith(ART_PREFIX)):
+        return art_path(url)
+    rk = str(rating_key)
+    m = _W_RE.search(url)
+    rev = m.group(3)[:12] if m else "0"
+    try:
+        exp = float(parse_qs(urlsplit(url).query).get("exp", ["0"])[0])
+    except ValueError:
+        exp = 0.0
+    if len(art_seen) > 50000:
+        art_seen.clear()
+    art_seen.setdefault((rk, field), {})[art_width(url)] = (url, exp or time.time() + 3600)
+    return f"/library/metadata/{quote(rk, safe='')}/{field}/{rev}"
 
 
 def epoch(ts: Optional[str]) -> Optional[int]:
@@ -327,8 +363,8 @@ def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = No
         "studio": (item.get("studios") or [None])[0],
         "originallyAvailableAt": item.get("release_date") or item.get("air_date"),
         "addedAt": epoch(item.get("added_at")),
-        "thumb": art_path(item.get("poster_url")),
-        "art": art_path(item.get("backdrop_url")),
+        "thumb": art_ref(item.get("poster_url"), cid, "poster_url"),
+        "art": art_ref(item.get("backdrop_url"), cid, "backdrop_url"),
         "Guid": guids(item),
     }
     if library_id:
@@ -351,7 +387,7 @@ def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = No
     if item.get("rating_tmdb"):
         m["audienceRating"] = round(float(item["rating_tmdb"]), 1)
         m["audienceRatingImage"] = "themoviedb://image.rating"
-    logo = art_path(item.get("logo_url"))
+    logo = art_ref(item.get("logo_url"), cid, "logo_url")
     images = [{"type": "coverPoster", "url": m["thumb"]}] if m["thumb"] else []
     if m["art"]:
         images.append({"type": "background", "url": m["art"]})
@@ -378,22 +414,24 @@ def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = No
         m["parentRatingKey"] = item.get("series_id") or (series or {}).get("content_id")
         m["parentTitle"] = item.get("series_title") or (series or {}).get("title")
         if series:
-            m["parentThumb"] = art_path(series.get("poster_url"))
-            m["art"] = m["art"] or art_path(series.get("backdrop_url"))
+            sk = series.get("content_id")
+            m["parentThumb"] = art_ref(series.get("poster_url"), sk, "poster_url")
+            m["art"] = m["art"] or art_ref(series.get("backdrop_url"), sk, "backdrop_url")
         if m["parentRatingKey"]:
             m["parentKey"] = f"/library/metadata/{quote(str(m['parentRatingKey']))}"
     if ptype == "episode":
         m["index"] = item.get("episode_number")
         m["parentIndex"] = item.get("season_number")
-        m["thumb"] = art_path(item.get("still_url")) or m["thumb"]
+        m["thumb"] = art_ref(item.get("still_url"), cid, "still_url") or m["thumb"]
         gp = item.get("series_id") or (series or {}).get("content_id")
         m["grandparentRatingKey"] = gp
         m["grandparentTitle"] = item.get("series_title") or (series or {}).get("title")
-        m["grandparentThumb"] = (art_path(item.get("series_poster_url"))
-                                 or art_path((series or {}).get("poster_url")))
-        m["grandparentArt"] = (art_path(item.get("series_backdrop_url"))
-                               or art_path((series or {}).get("backdrop_url")))
-        m["parentThumb"] = art_path(item.get("season_poster_url"))
+        m["grandparentThumb"] = (art_ref(item.get("series_poster_url"), gp, "poster_url")
+                                 or art_ref((series or {}).get("poster_url"), gp, "poster_url"))
+        m["grandparentArt"] = (art_ref(item.get("series_backdrop_url"), gp, "backdrop_url")
+                               or art_ref((series or {}).get("backdrop_url"), gp, "backdrop_url"))
+        m["parentThumb"] = (art_ref(item.get("season_poster_url"), season_key, "poster_url") if season_key
+                            else art_ref(item.get("season_poster_url"), cid, "season_poster_url"))
         m["parentRatingKey"] = season_key
         m["parentTitle"] = f"Season {item.get('season_number')}" if item.get("season_number") is not None else None
         if gp:

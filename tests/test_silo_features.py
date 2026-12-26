@@ -143,7 +143,7 @@ async def test_cast_screen_for_silo():
         anon = await ac.get("/cast/screen", params={"server": "silo"})
     rows = r.json()["rows"]
     assert rows[0]["title"] == "New" and rows[0]["items"][0]["rating_key"] == "movie-tmdb-1"
-    assert rows[0]["items"][0]["thumb"].startswith("/art/")
+    assert rows[0]["items"][0]["thumb"] == "/library/metadata/movie-tmdb-1/poster_url/0"
     assert again.json() == r.json()
     assert anon.status_code == 401
 

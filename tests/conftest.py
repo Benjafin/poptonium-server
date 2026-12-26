@@ -50,4 +50,6 @@ def _reset_caches():
     silo._server_cache.update(expiry=0.0, info=None)
     silo_gateway._list_cache.clear()
     silo_gateway._picks.clear()
+    from app import silo_map
+    silo_map.art_seen.clear()
     yield

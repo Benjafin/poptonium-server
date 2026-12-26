@@ -555,7 +555,7 @@ async def children_data(s: silo.SiloSession, rk: str) -> tuple[list, dict]:
         metas = [sm.metadata(dict(x, type="episode"), season_key=rk, series=series)
                  for x in data.get("items") or []]
         for m in metas:
-            m["parentThumb"] = m.get("parentThumb") or sm.art_path(item.get("poster_url"))
+            m["parentThumb"] = m.get("parentThumb") or sm.art_ref(item.get("poster_url"), rk, "poster_url")
         metas.sort(key=lambda m: m.get("index") or 0)
         remember_files(metas)
         return metas, {"key": rk, "parentIndex": item.get("season_number"), "viewGroup": "episode"}
@@ -706,13 +706,99 @@ async def avatar(u: str, request: Request):
 _IMAGE_HOSTS = ("image.tmdb.org", "artworks.thetvdb.com", "assets.fanart.tv")
 
 
+# Artwork field -> Silo image slot (and its width parameter).
+_ART_SLOT = {"poster_url": "poster", "season_poster_url": "poster", "series_poster_url": "poster",
+             "backdrop_url": "backdrop", "series_backdrop_url": "backdrop", "logo_url": "logo",
+             "still_url": "still"}
+# Detail fields to try when the asked one is missing (an episode's still is its poster there).
+_ART_ALT = {"still_url": ("poster_url",)}
+_DEFAULT_LADDER = {"poster": [300, 500, 1000], "backdrop": [300, 1920, 2560], "logo": [500, 1280],
+                   "still": [300, 640, 1280]}
+_ladder_cache: dict = {"expiry": 0.0, "widths": None}
+_ART_PATH = re.compile(r"^/library/metadata/([^/?]+)/([a-z_]+)/[^/?]*")
+
+
+async def art_ladder(s: Optional[silo.SiloSession]) -> dict:
+    """Silo's artwork widths per slot (from /images/capabilities), cached."""
+    if _ladder_cache["widths"] and _ladder_cache["expiry"] > time.time():
+        return _ladder_cache["widths"]
+    widths = dict(_DEFAULT_LADDER)
+    if s is not None:
+        try:
+            data = await silo.get_json(s, "images/capabilities")
+            for slot, rungs in (data.get("widths") or {}).items():
+                vals = sorted({int(v) for v in rungs.values() if isinstance(v, (int, float))})
+                if vals:
+                    widths[slot] = vals
+            _ladder_cache.update(expiry=time.time() + 3600, widths=widths)
+        except HTTPException:
+            pass
+    return widths
+
+
+async def resolve_art(s: Optional[silo.SiloSession], rk: str, field: str,
+                      width: Optional[int] = None) -> Optional[str]:
+    """A signed Silo URL for an artwork slot at the ladder width closest to
+    `width` (at least it, when Silo has one that big). Reuses URLs seen while
+    mapping; asks Silo for the item again for a bigger size or a fresh signature."""
+    slot = _ART_SLOT.get(field, "poster")
+    rungs = (await art_ladder(s)).get(slot) or _DEFAULT_LADDER["poster"]
+    target = None
+    if width:
+        target = min([r for r in rungs if r >= width] or [max(rungs)])
+    now = time.time()
+    fresh = {w: u for w, (u, exp) in sm.art_seen.get((rk, field), {}).items() if exp > now + 300}
+    if fresh:
+        if target is None:
+            return fresh[max(fresh)]
+        big_enough = [w for w in fresh if w >= target]
+        if big_enough and min(big_enough) <= target * 2:
+            return fresh[min(big_enough)]
+    if s is not None:
+        want = target or (rungs[1] if len(rungs) > 1 else rungs[0])
+        try:
+            item = await silo.get_json(s, f"catalog/items/{quote(rk, safe='')}",
+                                       {f"{slot}_width": want, "poster_width": want} if slot == "still"
+                                       else {f"{slot}_width": want})
+            url = item.get(field) or next((item.get(f) for f in _ART_ALT.get(field, ()) if item.get(f)), None)
+            if url:
+                sm.art_ref(url, rk, field)
+                return url
+        except HTTPException as e:
+            log.info("Silo artwork %s/%s: %s", rk, field, e.status_code)
+    return fresh[max(fresh)] if fresh else None
+
+
+async def _serve_art(request: Request, rk: str, field: str) -> Response:
+    try:
+        width = int(float(request.query_params.get("width") or 0)) or None
+    except ValueError:
+        width = None
+    s = await silo.session_for(silo.token_from(request))
+    url = await resolve_art(s, unquote(rk), field, width)
+    if not url:
+        raise HTTPException(404 if s else 401, "Artwork unavailable")
+    return await _proxy_image(silo.api_url(url))
+
+
+@router.get("/library/metadata/{rating_key}/{field}/{rev}")
+async def artwork(rating_key: str, field: str, rev: str, request: Request):
+    if not silo.configured() or field not in _ART_SLOT:
+        raise HTTPException(404, "Not found")
+    return await _serve_art(request, rating_key, field)
+
+
 @router.get("/photo/:/transcode")
 async def photo_transcode(request: Request):
-    """Plex's image transcoder. Silo already serves sized images, so this proxies
-    the `url` target as is (width/height/format are not applied)."""
+    """Plex's image transcoder. Picks the Silo ladder size closest to `width` for
+    gateway artwork paths; other targets are proxied as is. No resizing, blur or
+    format change."""
     if not silo.configured():
         raise HTTPException(404, "Silo is not configured")
     url = request.query_params.get("url") or ""
+    m = _ART_PATH.match(url)
+    if m and m.group(2) in _ART_SLOT:
+        return await _serve_art(request, m.group(1), m.group(2))
     if url.startswith("/art/"):
         rest = url[len("/art/"):]
         return await _proxy_image(silo.api_url(f"artwork/{rest}"))

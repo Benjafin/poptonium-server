@@ -24,7 +24,7 @@ import re
 import time
 import unicodedata
 from typing import Optional
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
@@ -282,7 +282,7 @@ async def share_image(slug: str, kind: str):
     if not path:
         raise HTTPException(404, "No artwork")
     if m.get("_silo_session"):
-        return await _silo_artwork(path)
+        return await _silo_artwork(path, m["_silo_session"])
     width, height = _IMAGE_SIZES[kind]
     query = urlencode({"width": width, "height": height, "minSize": 1, "upscale": 1, "url": path})
     try:
@@ -303,12 +303,23 @@ async def share_image(slug: str, kind: str):
     )
 
 
-async def _silo_artwork(path: str) -> Response:
-    """A Silo item's artwork (gateway ``/art/...`` path; Silo signs these URLs)."""
-    if not path.startswith("/art/"):
+async def _silo_artwork(path: str, session_hash: Optional[str] = None) -> Response:
+    """A Silo item's artwork: a gateway artwork path (resolved to a signed Silo URL
+    through the sharer's session) or a signed ``/art/...`` path."""
+    from .silo_gateway import _ART_PATH, resolve_art
+    m = _ART_PATH.match(path)
+    if m:
+        s = await silo.session_by_hash(session_hash) if session_hash else None
+        url = await resolve_art(s, unquote(m.group(1)), m.group(2), 1200)
+        if not url:
+            raise HTTPException(404, "No artwork")
+        target = silo.api_url(url)
+    elif path.startswith("/art/"):
+        target = silo.api_url("artwork/" + path[len("/art/"):])
+    else:
         raise HTTPException(404, "No artwork")
     try:
-        resp = await http_client().get(silo.api_url("artwork/" + path[len("/art/"):]), timeout=20)
+        resp = await http_client().get(target, timeout=20)
     except Exception as e:
         log.warning("Share artwork %s failed: %s", path, e)
         raise HTTPException(502, "Artwork unavailable")

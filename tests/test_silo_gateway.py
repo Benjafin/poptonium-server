@@ -9,7 +9,7 @@ import respx
 from app import silo_gateway as gw
 from app import silo_map as sm
 from app.config import settings
-from tests.silo_helpers import PROFILE, SILO, auth, client_for, make_session, silo_on  # noqa: F401
+from tests.silo_helpers import PROFILE, SILO, TOKEN, auth, client_for, make_session, silo_on  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("silo_on")
 
@@ -100,13 +100,14 @@ def test_movie_metadata_shape():
     assert m["ratingKey"] == "movie-tmdb-1" and isinstance(m["ratingKey"], str)
     assert m["key"] == "/library/metadata/movie-tmdb-1"
     assert m["type"] == "movie" and m["librarySectionID"] == "1"
-    assert m["thumb"] == "/art/tmdb/movies/1/poster/w500.abc.webp?exp=1&sig=x"
+    assert m["thumb"] == "/library/metadata/movie-tmdb-1/poster_url/0"
+    assert sm.art_seen[("movie-tmdb-1", "poster_url")][0][0] == ART
     assert m["Guid"] == [{"id": "imdb://tt1160419"}, {"id": "tmdb://438631"}]
     assert m["duration"] == 9300000 and m["viewOffset"] == 600000
     assert m["addedAt"] == 1796119200
     assert m["Director"] == [{"tag": "Denis"}] and m["Writer"] == [{"tag": "Jon"}]
     assert m["Role"][0]["id"] < 2**31 and m["Role"][0]["thumb"].startswith("https://")
-    assert {"type": "clearLogo", "url": "/art/l.webp?sig=1"} in m["Image"]
+    assert {"type": "clearLogo", "url": "/library/metadata/movie-tmdb-1/logo_url/0"} in m["Image"]
     media = m["Media"][0]
     assert media["id"] == 42 and media["videoResolution"] == "4k" and media["selected"] is True
     part = media["Part"][0]
@@ -147,7 +148,7 @@ def test_series_season_episode_shapes():
     ep = sm.metadata(EPISODE, season_key="s1")
     assert ep["type"] == "episode" and ep["index"] == 2 and ep["parentIndex"] == 1
     assert ep["grandparentRatingKey"] == "series-tvdb-9" and ep["parentRatingKey"] == "s1"
-    assert ep["thumb"] == "/art/st.webp" and ep["viewOffset"] == 30000
+    assert ep["thumb"] == "/library/metadata/episode-tvdb-9-1-2/still_url/0" and ep["viewOffset"] == 30000
     card = sm.metadata({"content_id": "e", "episode_number": 1, "season_number": 1, "title": "E",
                         "files": [{"file_id": "5", "container": "mp4", "resolution": "720p"}],
                         "user_data": {"played": True}})
@@ -161,6 +162,9 @@ def test_language_and_misc_helpers():
     assert sm.lang_fields("und") == {} and sm.lang_fields(None) == {}
     assert sm.lang_fields("xx")["languageCode"] == "xx"
     assert sm.to_iso1("eng") == "en" and sm.to_iso1("dut") == "nl" and sm.to_iso1(None) is None
+    assert sm.art_ref(None, "x", "poster_url") is None
+    assert sm.art_ref("https://image.tmdb.org/x.jpg", "x", "poster_url") == "https://image.tmdb.org/x.jpg"
+    assert sm.art_width("/api/v2/artwork/a/original.abcdef01.webp") == 100000 and sm.art_width("x") == 0
     assert sm.art_path(None) is None and sm.art_path("https://x/y.jpg") == "https://x/y.jpg"
     assert sm.art_path("/api/v2/profile-avatars/a") == "/silo-api/profile-avatars/a"
     assert sm.epoch("bad") is None and sm.epoch(None) is None
@@ -407,7 +411,7 @@ async def test_children_of_show_season_and_other():
     e = eps.json()["MediaContainer"]["Metadata"]
     assert [x["index"] for x in e] == [1, 3]
     assert e[0]["parentRatingKey"] == "s1" and e[0]["grandparentRatingKey"] == "series-tvdb-9"
-    assert e[0]["grandparentThumb"].startswith("/art/")
+    assert e[0]["grandparentThumb"] == "/library/metadata/series-tvdb-9/poster_url/0"
     assert none.json()["MediaContainer"]["size"] == 0
 
 
@@ -564,3 +568,54 @@ async def test_cors_on_gateway_paths_only():
     assert ident.headers["access-control-allow-origin"] == "*"
     assert "Content-Range" in ident.headers["access-control-expose-headers"]
     assert "access-control-allow-origin" not in other.headers
+
+
+@respx.mock
+async def test_artwork_paths_pick_ladder_size_and_resign(monkeypatch):
+    """Stable artwork paths: served from the signed URL seen while mapping when it
+    is big enough; a bigger width (or an expired signature) asks Silo again."""
+    import time as _t
+    gw._ladder_cache.update(expiry=0.0, widths=None)
+    respx.get(f"{SILO}/images/capabilities").mock(return_value=httpx.Response(200, json={"widths": {
+        "poster": {"small": 300, "medium": 500, "large": 1000}}}))
+    small = f"/api/v2/artwork/p/w300.aaaaaaaaaaaa.webp?exp={int(_t.time()) + 86400}&sig=1"
+    sm.art_ref(small, "movie-tmdb-1", "poster_url")
+    big = f"/api/v2/artwork/p/w1000.aaaaaaaaaaaa.webp?exp={int(_t.time()) + 86400}&sig=2"
+    detail = respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(
+        return_value=httpx.Response(200, json=dict(MOVIE, poster_url=big)))
+    w300 = respx.get("http://silo.test/api/v2/artwork/p/w300.aaaaaaaaaaaa.webp").mock(
+        return_value=httpx.Response(200, content=b"small"))
+    w1000 = respx.get("http://silo.test/api/v2/artwork/p/w1000.aaaaaaaaaaaa.webp").mock(
+        return_value=httpx.Response(200, content=b"big"))
+    path = "/library/metadata/movie-tmdb-1/poster_url/aaaaaaaaaaaa"
+    async with client_for(gw.router) as ac:
+        a = await ac.get("/silo/photo/:/transcode", params={"url": path, "width": 300, "X-Plex-Token": TOKEN})
+        b = await ac.get("/silo/photo/:/transcode", params={"url": path, "width": 800, "X-Plex-Token": TOKEN})
+        c = await ac.get(f"/silo{path}", params={"width": 900})  # no token, but now known
+        d = await ac.get(f"/silo{path}")
+        bad = await ac.get("/silo/library/metadata/movie-tmdb-1/nonsense/x")
+        anon = await ac.get("/silo/library/metadata/other/poster_url/x")
+    assert a.content == b"small" and b.content == b"big" and c.content == b"big" and d.content == b"big"
+    assert detail.call_count == 1
+    assert detail.calls[0].request.url.params["poster_width"] == "1000"
+    assert bad.status_code == 404 and anon.status_code == 401
+    assert w300.called and w1000.called
+
+
+@respx.mock
+async def test_artwork_expired_signature_and_failures():
+    gw._ladder_cache.update(expiry=0.0, widths=None)
+    respx.get(f"{SILO}/images/capabilities").mock(return_value=httpx.Response(500))
+    old = "/api/v2/artwork/e/w500.bbbbbbbbbbbb.webp?exp=1&sig=old"
+    sm.art_ref(old, "episode-x", "still_url")
+    s = await make_session(token="psg_art")
+    fresh = "/api/v2/artwork/e/w640.bbbbbbbbbbbb.webp?exp=9999999999&sig=new"
+    route = respx.get(f"{SILO}/catalog/items/episode-x").mock(
+        return_value=httpx.Response(200, json={"content_id": "episode-x", "poster_url": fresh}))
+    assert await gw.resolve_art(s, "episode-x", "still_url", 600) == fresh  # still falls back to poster
+    assert route.calls[0].request.url.params["still_width"] == "640"
+    route.mock(return_value=httpx.Response(404))
+    assert await gw.resolve_art(s, "nothing", "logo_url", None) is None
+    sm.art_ref("/api/v2/artwork/l/w500.cccccccccccc.webp?exp=9999999999&sig=k", "kept", "logo_url")
+    respx.get(f"{SILO}/catalog/items/kept").mock(return_value=httpx.Response(500))
+    assert "w500" in await gw.resolve_art(s, "kept", "logo_url", 1280)  # Silo down: keep what we have
