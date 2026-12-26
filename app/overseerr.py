@@ -182,7 +182,7 @@ async def overseerr_request(
     token: str = Depends(require_plex_user_token),
 ):
     if holyarrs.active():
-        return await holyarrs.request(req.tmdb_id, req.media_type, req.seasons)
+        return await holyarrs.request(req.tmdb_id, req.media_type, req.seasons, token)
     if not settings.OVERSEERR_URL or not settings.OVERSEERR_API_KEY:
         raise HTTPException(503, "Overseerr not configured")
 

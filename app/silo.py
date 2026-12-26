@@ -400,6 +400,10 @@ async def silo_login(body: LoginBody):
         refresh_token=refresh, device_id=device_id[:128],
     )
     await _save(s)
+    # Credit this person's HolyArrs asks to them (needs the password, so only now).
+    from . import holyarrs_people
+    if holyarrs_people.enabled():
+        asyncio.create_task(holyarrs_people.sign_in_silo(s.user_id, body.username, body.password))
     info = await server_info()
     return {
         "token": token,

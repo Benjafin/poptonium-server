@@ -199,17 +199,24 @@ async def details(tmdb_id: int, media_type: str) -> dict:
     }
 
 
-async def request(tmdb_id: int, media_type: str, seasons: Optional[list[int]]) -> dict:
+async def request(tmdb_id: int, media_type: str, seasons: Optional[list[int]],
+                  token: Optional[str] = None) -> dict:
     """Ask for a movie or show (whole, or the given seasons).
 
-    Asks are made with the owner's API key, so HolyArrs records the owner as the
-    asker; HolyArrs has no "on behalf of" field for API keys."""
+    Made as the caller when they have a HolyArrs session of their own (see
+    holyarrs_people), otherwise with the owner's API key, which HolyArrs records as
+    the owner asking."""
     if not configured():
         raise HTTPException(503, "HolyArrs not configured")
     kind = _kind(media_type)
     body: dict = {"id": f"tmdb:{tmdb_id}", "kind": kind}
     if kind == "show" and seasons:
         body["seasons"] = seasons
+    from . import holyarrs_people
+    mine = await holyarrs_people.ask(token, body)
+    if mine is not None:
+        _owned_cache["expiry"] = 0.0
+        return {"status": "requested", "detail": mine}
     resp = await http_client().post(_url("asks"), json=body, headers=_headers(), timeout=30)
     if resp.status_code in (200, 201):
         _owned_cache["expiry"] = 0.0  # the next status read should see the ask
