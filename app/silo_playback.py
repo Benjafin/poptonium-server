@@ -21,6 +21,7 @@ profile parameters (``X-Plex-Client-Profile-Extra``, ``X-Plex-Platform``,
 ``directPlay``/``directStream``/``directStreamAudio``, ``maxVideoBitrate``).
 """
 
+import asyncio
 import json
 import re
 import time
@@ -342,8 +343,9 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
     q = request.query_params
     caps, plat = client_capabilities(request, derive)
     video, audio = caps.get("codecs_video") or [], caps.get("codecs_audio") or []
-    if q.get("directStreamAudio") == "0":
-        audio = ["aac"]  # Plex's "convert the audio": only AAC passes unconverted
+    # Plex's directStreamAudio=0 ("convert the audio") applies to converted streams
+    # only; direct play of the original stays as the device allows.
+    converted_audio = ["aac"] if q.get("directStreamAudio") == "0" else audio
     protocol = (q.get("protocol") or "http").lower()
     direct_play = q.get("directPlay", "1") != "0"
     direct_stream = q.get("directStream", "1") != "0"
@@ -352,13 +354,14 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
                                    embedded_text=True,
                                    claims=("client_selected_audio_track_v1",) if platform in ("ios", "android") else ()),
         # Always offered: Silo converts audio and re-encodes video only into HLS.
-        "hls": _delivery(True, ["hls"], video, audio, plat, embedded_text=False,
+        "hls": _delivery(True, ["hls"], video, converted_audio, plat, embedded_text=False,
                          h264_8bit_only=platform == "chromecast"),
     }
     # Progressive remux only for clients that play `start` itself (Android, the
     # receiver). The iOS player opens start.m3u8 after a protocol=http decision.
     if protocol != "hls" and direct_stream and platform != "ios":
-        deliveries["progressive"] = _delivery(True, ["mkv", "mp4"], video, audio, plat, embedded_text=False)
+        deliveries["progressive"] = _delivery(True, ["mkv", "mp4"], video, converted_audio, plat,
+                                              embedded_text=False)
     try:
         offset = max(0.0, float(q.get("offset") or 0))
     except ValueError:
@@ -951,6 +954,55 @@ async def subtitle_stream(stream: str, request: Request):
     file_id, _, ordinal = d
     fmt = (request.query_params.get("format") or ext or "").lower()
     ext = {"webvtt": "vtt", "vtt": "vtt", "ass": "ass", "ssa": "ass", "srt": "srt", "subrip": "srt"}.get(fmt)
+    key = (s.identity, file_id, ordinal, ext or "")
+    now = time.time()
+    hit = _sub_cache.get(key)
+    if hit and hit[0] > now:
+        return _subtitle_response(hit[1], ext)
+    job = _sub_jobs.get(key)
+    if job is None or job.done() and job.exception() is not None:
+        job = asyncio.get_running_loop().create_task(_fetch_subtitle(request, s, file_id, ordinal, ext))
+        _sub_jobs[key] = job
+    try:
+        content = await asyncio.wait_for(asyncio.shield(job), SUB_WAIT)
+    except asyncio.TimeoutError:
+        # Silo is still extracting: the fetch goes on, and the retry gets it from cache.
+        return Response("Subtitle is being prepared; retry shortly", status_code=503,
+                        headers={"Retry-After": str(SUB_RETRY_AFTER)})
+    except _Busy as busy:
+        _sub_jobs.pop(key, None)
+        return Response("Subtitle is being prepared; retry shortly", status_code=503,
+                        headers={"Retry-After": busy.retry_after})
+    except Exception:
+        _sub_jobs.pop(key, None)
+        raise
+    _sub_jobs.pop(key, None)
+    if len(_sub_cache) > 200:
+        for k in sorted(_sub_cache, key=lambda k: _sub_cache[k][0])[:100]:
+            _sub_cache.pop(k, None)
+    _sub_cache[key] = (now + SUB_CACHE_TTL, content)
+    return _subtitle_response(content, ext)
+
+
+# Whole-track subtitle fetches. Silo extracts an embedded track the first time it is
+# asked for, which can take longer than a player waits, so a fetch runs in the
+# background: the request waits SUB_WAIT seconds, then answers 503 with Retry-After,
+# and the finished track is kept for SUB_CACHE_TTL so the retry is instant.
+SUB_WAIT = 4.0
+SUB_RETRY_AFTER = 3
+SUB_CACHE_TTL = 600
+_sub_jobs: dict[tuple, asyncio.Task] = {}
+_sub_cache: dict[tuple, tuple[float, bytes]] = {}
+
+
+class _Busy(Exception):
+    def __init__(self, retry_after: str):
+        super().__init__(retry_after)
+        self.retry_after = retry_after
+
+
+async def _fetch_subtitle(request: Request, s: silo.SiloSession, file_id: str, ordinal: int,
+                          ext: Optional[str]) -> bytes:
     temp = None
     play = _latest(s.identity, file_id=file_id)
     if play is None:
@@ -964,14 +1016,12 @@ async def subtitle_stream(stream: str, request: Request):
             if ext == "ass" and (entry.get("codec") or "") not in ("ass", "ssa"):
                 raise HTTPException(415, "ASS output needs an ASS/SSA source")
             url = _with_ext(url, ext)
-        r = await http_client().get(silo.api_url(url), headers=s.headers(), timeout=60)
+        r = await http_client().get(silo.api_url(url), headers=s.headers(), timeout=300)
         if r.status_code == 503:
-            # Silo extracts a few tracks at a time: tell the client when to retry.
-            return Response("Subtitle is being prepared; retry shortly", status_code=503,
-                            headers={"Retry-After": r.headers.get("retry-after") or "2"})
+            raise _Busy(r.headers.get("retry-after") or "2")
         if r.status_code != 200:
             raise HTTPException(502 if r.status_code >= 500 else r.status_code, "Subtitle unavailable")
-        return _subtitle_response(r.content, ext)
+        return r.content
     finally:
         if temp is not None:
             await stop_play(s, temp)  # Silo limits concurrent sessions: end it now
@@ -1042,9 +1092,12 @@ async def _next_episodes(s: silo.SiloSession, item: dict, limit: int = 25) -> li
 
 
 def _queue_container(qid: int, qd: dict) -> dict:
+    for it in qd["items"]:
+        it["playQueueItemID"] = int(it["playQueueItemID"])  # the clients decode Ints
+    qid = int(qid)
     return {"MediaContainer": {
         "size": len(qd["items"]), "playQueueID": qid, "playQueueVersion": 1,
-        "playQueueSelectedItemID": qd["items"][0]["playQueueItemID"] if qd["items"] else 0,
+        "playQueueSelectedItemID": int(qd["items"][0]["playQueueItemID"]) if qd["items"] else 0,
         "playQueueSelectedItemOffset": 0, "playQueueSelectedMetadataItemID": qd["items"][0]["ratingKey"] if qd["items"] else None,
         "playQueueShuffled": False, "playQueueSourceURI": qd["uri"], "playQueueTotalCount": len(qd["items"]),
         "Metadata": qd["items"],

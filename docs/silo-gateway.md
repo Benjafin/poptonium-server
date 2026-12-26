@@ -73,8 +73,10 @@ ended the session itself) and the start URL of a stopped session. A new session 
 decision at the current position.
 
 Whole subtitle tracks: `GET /library/streams/{id}` with `.srt`/`.vtt`/`.ass` or `format=`
-(`srt`, `webvtt`, `ass`), labelled with the matching content type. While Silo is still
-extracting a track it answers **503** with `Retry-After`. `/:/timeline` reports progress and stops the session on
+(`srt`, `webvtt`, `ass`), labelled with the matching content type. Silo extracts an
+embedded track the first time it is asked for: when that takes more than a few seconds the
+gateway answers **503** with `Retry-After` while the fetch continues, and keeps the finished
+track for 10 minutes so the retry is instant. `/:/timeline` reports progress and stops the session on
 `state=stopped`; sessions also stop on `.../stop`, when a new decision replaces them, and
 after 5 idle minutes.
 

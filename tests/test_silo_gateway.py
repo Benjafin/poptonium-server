@@ -150,6 +150,8 @@ def test_series_season_episode_shapes():
     assert ep["type"] == "episode" and ep["index"] == 2 and ep["parentIndex"] == 1
     assert ep["grandparentRatingKey"] == "series-tvdb-9" and ep["parentRatingKey"] == "s1"
     assert ep["thumb"] == "/library/metadata/episode-tvdb-9-1-2/still_url/0" and ep["viewOffset"] == 30000
+    rewatch = sm.metadata(dict(MOVIE, user_state={"played": True}, position_seconds=1200))
+    assert rewatch["viewCount"] == 1 and rewatch["viewOffset"] == 1200000  # both, like Plex
     card = sm.metadata({"content_id": "e", "episode_number": 1, "season_number": 1, "title": "E",
                         "files": [{"file_id": "5", "container": "mp4", "resolution": "720p"}],
                         "user_data": {"played": True}})

@@ -738,3 +738,68 @@ async def test_live_plays_survive_a_restart():
     assert seg.content == b"ts"
     assert [json.loads(c.request.content)["sequence"] for c in prog.calls] == [1, 2]  # sequence kept
     assert pb._plays["s1"].token_hash == silo._digest(TOKEN)
+
+
+
+@respx.mock
+async def test_direct_stream_audio_off_spares_direct_play():
+    """directStreamAudio=0 converts audio only on converted deliveries."""
+    _item()
+    start = _start_route(plan(delivery="original_http", protocol="http_progressive", url=f"/api/v2/stream/{SID}?st=x"))
+    async with client_for(pb.router) as ac:
+        r = await ac.get("/silo/video/:/transcode/universal/decision",
+                         params=_q(protocol="http", directPlay=1, directStream=1, directStreamAudio=0),
+                         headers={"X-Plex-Platform": "iOS"})
+    d = _body(start)["client_playback_context"]["deliveries"]
+    assert "eac3" in d["original_http"]["audio_decode_codecs"]
+    assert d["hls"]["audio_decode_codecs"] == ["aac"]
+    assert r.json()["MediaContainer"]["generalDecisionCode"] == 1000
+
+
+async def test_play_queue_ids_are_integers_even_from_old_rows():
+    s = await silo.session_for(TOKEN)
+    qid = await pb._save_queue(s.identity, "/library/metadata/x", [{"ratingKey": "x"}])
+    db = await gw.get_db()
+    try:
+        await db.execute("UPDATE silo_play_queues SET items = ? WHERE id = ?",
+                         (json.dumps([{"ratingKey": "x", "playQueueItemID": "86226004"}]), qid))
+        await db.commit()
+    finally:
+        await db.close()
+    async with client_for(pb.router) as ac:
+        r = await ac.get(f"/silo/playQueues/{qid}", params={"X-Plex-Token": TOKEN})
+    mc = r.json()["MediaContainer"]
+    assert mc["Metadata"][0]["playQueueItemID"] == 86226004 and mc["playQueueSelectedItemID"] == 86226004
+    assert isinstance(mc["playQueueID"], int)
+
+
+@respx.mock
+async def test_slow_subtitle_extraction_answers_503_then_serves_from_cache(monkeypatch):
+    """Silo takes long to extract an embedded track: the client gets 503 with
+    Retry-After quickly, the fetch continues, and the retry is served at once."""
+    import asyncio
+    monkeypatch.setattr(pb, "SUB_WAIT", 0.05)
+    _item()
+    _start_route(plan())
+    release = asyncio.Event()
+
+    async def slow(request):
+        await release.wait()
+        return httpx.Response(200, text="1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+    upstream = respx.get(f"http://silo.test/api/v2/stream/{SID}/subtitles/2.srt").mock(side_effect=slow)
+    async with client_for(pb.router) as ac:
+        await _play(ac)
+        first = await ac.get("/silo/library/streams/42202.srt", params={"X-Plex-Token": TOKEN})
+        second = await ac.get("/silo/library/streams/42202.srt", params={"X-Plex-Token": TOKEN})
+        release.set()
+        for _ in range(100):
+            if not any(not j.done() for j in pb._sub_jobs.values()):
+                break
+            await asyncio.sleep(0.01)
+        done = await ac.get("/silo/library/streams/42202.srt", params={"X-Plex-Token": TOKEN})
+        cached = await ac.get("/silo/library/streams/42202.srt", params={"X-Plex-Token": TOKEN})
+    assert first.status_code == 503 and first.headers["retry-after"] == "3"
+    assert second.status_code == 503  # still the same fetch, not a second one
+    assert done.status_code == 200 and done.text.startswith("1\n00:00:01,000")
+    assert cached.status_code == 200
+    assert upstream.call_count == 1

@@ -376,8 +376,10 @@ def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = No
         m["duration"] = int(float(versions[0]["duration"]) * 1000)
     elif runtime:
         m["duration"] = int(runtime) * 60000
+    # Silo clears the resume point when an item completes, so a position on a played
+    # item is a rewatch in progress; Plex sends both viewCount and viewOffset then.
     pos = item.get("position_seconds") or ud.get("position_seconds")
-    if pos and not (us.get("played") or ud.get("played")):
+    if pos:
         m["viewOffset"] = int(float(pos) * 1000)
     played = bool(us.get("played") or ud.get("played"))
     if played:

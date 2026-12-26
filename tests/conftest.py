@@ -55,6 +55,8 @@ def _reset_caches():
         con.execute(f"DROP TABLE IF EXISTS {table}")
     con.commit()
     con.close()
-    from app import silo_map
+    from app import silo_map, silo_playback
     silo_map.art_seen.clear()
+    silo_playback._sub_cache.clear()
+    silo_playback._sub_jobs.clear()
     yield
