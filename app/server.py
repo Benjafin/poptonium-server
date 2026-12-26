@@ -43,6 +43,8 @@ from . import (
     ratings,
     sections,
     share,
+    silo,
+    silo_gateway,
     subtitle_prefs,
 )
 
@@ -67,6 +69,8 @@ app.add_middleware(
     expose_headers=["X-Subtitle-Source"],
     allow_credentials=False,
 )
+# The Silo gateway is read by players on any origin (added last, so outermost).
+app.add_middleware(silo_gateway.GatewayCORS)
 
 # Aggregate every feature router into one, then mount it under each prefix.
 # Per-endpoint config mutations carry their own require_admin dependency
@@ -89,6 +93,8 @@ for _module in (
     opensubtitles,
     capabilities,
     auth,
+    silo,
+    silo_gateway,
 ):
     api.include_router(_module.router)
 
@@ -131,6 +137,11 @@ async def startup():
             log.error("Overseerr connection failed: %s", e)
     else:
         log.info("Overseerr not configured (OVERSEERR_URL or OVERSEERR_API_KEY missing)")
+
+    if silo.configured():
+        info = await silo.server_info(force=True)
+        log.info("Silo gateway on at /silo for %s (%s)", settings.SILO_URL,
+                 info.get("server_name") if info.get("server_id") else "unreachable")
 
     if holyarrs.configured():
         ok, detail = await holyarrs.probe(settings.HOLYARRS_URL, settings.HOLYARRS_API_KEY)

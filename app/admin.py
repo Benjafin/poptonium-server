@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from . import holyarrs
+from . import silo
 from . import scheduler as scheduler_mod
 from . import section_templates
 from .cast_subtitles import media_status
@@ -53,6 +54,13 @@ async def _probe_holyarrs() -> Optional[bool]:
     return ok
 
 
+async def _probe_silo() -> Optional[bool]:
+    if not silo.configured():
+        return None
+    ok, _ = await silo.probe(settings.SILO_URL)
+    return ok
+
+
 async def _probe_overseerr() -> Optional[bool]:
     if not (settings.OVERSEERR_URL and settings.OVERSEERR_API_KEY):
         return None
@@ -87,8 +95,8 @@ async def admin_status():
     onboarding_dismissed = bool(await meta_get("onboarding_dismissed"))
 
     # Live health probes (concurrent, short timeout). None = not configured.
-    plex_health, overseerr_health, holyarrs_health = await asyncio.gather(
-        _probe_plex(), _probe_overseerr(), _probe_holyarrs()
+    plex_health, overseerr_health, holyarrs_health, silo_health = await asyncio.gather(
+        _probe_plex(), _probe_overseerr(), _probe_holyarrs(), _probe_silo()
     )
     plugins = await all_plugins()
 
@@ -127,6 +135,7 @@ async def admin_status():
         "holyarrs": {"configured": holyarrs.configured(), "healthy": holyarrs_health,
                      "url": settings.HOLYARRS_URL, "serves_requests": holyarrs.active()},
         "plex": {"configured": plex_configured(), "healthy": plex_health, "url": settings.PLEX_URL},
+        "silo": {"configured": silo.configured(), "healthy": silo_health, "url": settings.SILO_URL},
         "opensubtitles": {"configured": opensubtitles_configured(), "username": settings.OPENSUBTITLES_USERNAME},
         "sharing": {"configured": sharing_enabled(), "healthy": None},
         "cast_subtitles": await media_status(),
@@ -332,6 +341,13 @@ async def admin_config_test(body: ConfigTest):
             if not (url and key):
                 return {"ok": False, "detail": "URL and API key required"}
             ok, detail = await holyarrs.probe(url, key)
+            return {"ok": ok, "detail": detail}
+
+        if svc == "silo":
+            url = _test_value(v, "SILO_URL").strip()
+            if not url:
+                return {"ok": False, "detail": "URL required (blank turns Silo off)"}
+            ok, detail = await silo.probe(url)
             return {"ok": ok, "detail": detail}
 
         if svc == "mdblist":

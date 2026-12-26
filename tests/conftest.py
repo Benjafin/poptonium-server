@@ -39,11 +39,15 @@ def _reset_settings():
 def _reset_caches():
     """Clear the module-level auth/user caches between tests so a cached result
     from one test can't leak into (or starve an expected HTTP call in) the next."""
-    from app import client_auth, overseerr
+    from app import client_auth, overseerr, silo, silo_gateway
 
     client_auth._token_cache.clear()
     client_auth._account_cache.clear()
     client_auth._identity_cache.clear()
     client_auth._shared_map_cache.update(expiry=0.0, by_digest={})
     overseerr._user_cache.update(expiry=0.0, by_plex_id={}, by_email={})
+    silo._session_cache.clear()
+    silo._server_cache.update(expiry=0.0, info=None)
+    silo_gateway._list_cache.clear()
+    silo_gateway._picks.clear()
     yield

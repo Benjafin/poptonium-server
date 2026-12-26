@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from .cast_subtitles import ffmpeg_path, find_stream, item_for_user, local_path, server_machine_id
+from . import silo
 from .client_auth import require_plex_user_token
 from .config import log, settings
 from .http_client import http_client
@@ -201,6 +202,8 @@ async def cast_audio(
     machineIdentifier: Optional[str] = Query(None, max_length=64),
     token: str = Depends(require_plex_user_token),
 ):
+    if silo.is_gateway_token(token):
+        raise HTTPException(501, "Split audio is not available on Silo")
     binary = ffmpeg_path()
     if not binary:
         raise HTTPException(501, "ffmpeg is not installed")

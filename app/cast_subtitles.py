@@ -27,6 +27,7 @@ from typing import AsyncIterator, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 
+from . import silo
 from .client_auth import require_plex_user_token
 from .config import DB_PATH, log, settings
 from .http_client import http_client
@@ -210,6 +211,8 @@ async def cast_subtitles(
     machineIdentifier: Optional[str] = Query(None, max_length=64),
     token: str = Depends(require_plex_user_token),
 ):
+    if silo.is_gateway_token(token):
+        raise HTTPException(501, "Backend subtitle extraction is not available on Silo (the gateway serves /silo/library/streams/{id})")
     binary = ffmpeg_path()
     if not binary:
         raise HTTPException(501, "ffmpeg is not installed")

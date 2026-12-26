@@ -8,6 +8,9 @@ param) and validate it against the configured Plex server. This stops anonymous
 internet callers from abusing those endpoints when the service is exposed
 alongside Plex, without the app needing a separate login.
 
+Silo users present a gateway token (``psg_...``, see ``silo``) instead; it passes
+the same gates, and per-user stores key them as ``silo:<user>:<profile>``.
+
 The service always runs alongside Plex, so if Plex isn't configured we can't
 validate and the gate fails CLOSED (returns 503).
 """
@@ -19,6 +22,7 @@ from typing import Optional
 
 from fastapi import HTTPException, Request
 
+from . import silo
 from .config import PLEX_TV_USER_URL, log, settings
 from .http_client import http_client
 from .plex import plex_configured
@@ -214,8 +218,8 @@ async def resolve_caller_identity(token: str) -> Optional[dict]:
     Overseerr attribution. Tries the local shared-users map first — this is what
     handles the server-scoped access tokens the client actually sends — then falls
     back to the plex.tv account lookup for a full account token not in that map."""
-    if not token:
-        return None
+    if not token or silo.is_gateway_token(token):
+        return None  # Silo callers have no Plex identity: owner attribution
     mapped = (await _plex_shared_identity_map()).get(_digest(token))
     if mapped is not None:
         return mapped
@@ -226,7 +230,7 @@ async def plex_user_can_access(token: str, rating_key: str) -> bool:
     """True if `token` (the caller's own Plex token) can read the given library
     item — i.e. the user actually has access to it. Used to gate server-side
     actions performed with the admin token against a client-supplied ratingKey."""
-    if not token or not rating_key:
+    if not token or not rating_key or silo.is_gateway_token(token):
         return False
     # Accept either a bare key or a /library/metadata/<k> path.
     rk = str(rating_key).strip().strip("/").split("/")[-1]
@@ -253,10 +257,15 @@ def _extract_plex_token(request: Request) -> Optional[str]:
 
 
 async def require_plex_user(request: Request) -> None:
-    """Dependency: allow only callers presenting a Plex token this server accepts."""
+    """Dependency: allow only callers presenting a Plex token this server accepts,
+    or a live Silo gateway token."""
+    token = _extract_plex_token(request)
+    if silo.is_gateway_token(token):
+        if await silo.session_for(token) is None:
+            raise HTTPException(401, "Sign in to Silo again")
+        return
     if not plex_configured():
         raise HTTPException(503, "Client authentication unavailable: Plex not configured")
-    token = _extract_plex_token(request)
     if not token or not await validate_plex_token(token):
         raise HTTPException(401, "A valid Plex token is required")
 
@@ -273,6 +282,11 @@ async def require_plex_account(request: Request) -> str:
     returned id is authoritative — endpoints MUST key per-user data on it and
     never on a client-supplied id (this is what closes the IDOR)."""
     token = _extract_plex_token(request)
+    if silo.is_gateway_token(token):
+        session = await silo.session_for(token)
+        if session is None:
+            raise HTTPException(401, "Sign in to Silo again")
+        return session.identity
     account_id = await plex_account_id(token) if token else None
     if not account_id:
         raise HTTPException(401, "A valid Plex account token is required")

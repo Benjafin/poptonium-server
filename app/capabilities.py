@@ -20,6 +20,7 @@ from .plugins import all_plugins, probe_plugin
 from .share import sharing_enabled
 
 from .cast_subtitles import ffmpeg_path
+from . import silo
 
 router = APIRouter()
 
@@ -67,4 +68,21 @@ async def capabilities():
         # Online subtitle search needs both OpenSubtitles creds and Plex (to upload).
         "opensubtitles_configured": opensubtitles_configured() and plex_configured(),
         "plugins": plugin_caps,
+        "silo": await _silo_caps(),
+    }
+
+
+async def _silo_caps() -> dict:
+    """What a Silo client needs to know about the gateway at /silo. Backend features
+    that only exist for Plex are listed under `unsupported` so the apps can hide them."""
+    if not silo.configured():
+        return {"configured": False}
+    info = await silo.server_info()
+    return {
+        "configured": True,
+        "server_id": info.get("server_id"),
+        "server_name": info.get("server_name"),
+        "gateway_path": "/silo",
+        "unsupported": ["cast_audio", "opensubtitles", "poster_upload", "collections_edit",
+                        "plex_home_users"],
     }

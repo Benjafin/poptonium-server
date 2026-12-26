@@ -1,0 +1,756 @@
+"""The Silo gateway: the Plex Media Server subset the apps use, answered from Silo.
+
+Mounted at ``/silo``. The apps point their Plex server URL here and send their
+gateway token (see ``silo``) as ``X-Plex-Token``; responses are Plex-shaped
+JSON built by ``silo_map``. Playback lives in ``silo_playback``.
+
+Plex endpoints with no Silo equivalent (poster upload, online subtitle search,
+collection edits) answer 501 so the apps can tell "not here" from a failure.
+"""
+
+import asyncio
+import random
+import re
+import time
+from typing import Optional
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+
+from . import silo
+from . import silo_map as sm
+from .config import log
+from .db import get_db
+from .http_client import http_client
+from .plex_proxy import LIST_FIELDS, _enrich_media_container, _trim_listing
+
+router = APIRouter(prefix="/silo")
+
+_PAGE = 200
+# Ask Silo for artwork large enough for the clients' biggest card and hero sizes.
+IMG = {"poster_width": 500, "backdrop_width": 1280, "logo_width": 500, "still_width": 640}
+_LIST_TTL = 30
+_list_cache: dict[tuple, tuple[float, list]] = {}
+
+# Stream choices made through PUT /library/parts/{id}: (identity, file_id) ->
+# {"audio": ordinal|None, "subtitle": ordinal|-1}. Applied to the next playback
+# start and reflected as `selected` in metadata.
+_picks: dict[tuple[str, str], dict] = {}
+
+
+async def save_folds() -> None:
+    """Persist stream ids folded while mapping (see silo_map.stream_id)."""
+    if not sm.pending_folds:
+        return
+    rows = [(n, f, k, o) for n, (f, k, o) in sm.pending_folds.items()]
+    sm.pending_folds.clear()
+    db = await get_db()
+    try:
+        await _ensure_folds(db)
+        await db.executemany("INSERT OR IGNORE INTO silo_stream_ids (id, file_id, kind, ordinal) "
+                             "VALUES (?, ?, ?, ?)", rows)
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def _ensure_folds(db) -> None:
+    await db.execute("CREATE TABLE IF NOT EXISTS silo_stream_ids (id INTEGER PRIMARY KEY, "
+                     "file_id TEXT NOT NULL, kind TEXT NOT NULL, ordinal INTEGER NOT NULL)")
+
+
+async def decode_stream(sid) -> Optional[tuple[str, str, int]]:
+    """silo_map.decode_stream_id, falling back to persisted folded ids."""
+    got = sm.decode_stream_id(sid)
+    if got is not None:
+        return got
+    try:
+        n = int(sid)
+    except (TypeError, ValueError):
+        return None
+    if n < sm._FOLD_BASE:
+        return None
+    db = await get_db()
+    try:
+        await _ensure_folds(db)
+        cur = await db.execute("SELECT file_id, kind, ordinal FROM silo_stream_ids WHERE id = ?", (n,))
+        row = await cur.fetchone()
+    finally:
+        await db.close()
+    if not row:
+        return None
+    sm.folded[n] = (row["file_id"], row["kind"], row["ordinal"])
+    return sm.folded[n]
+
+
+# File id -> rating key, learned whenever metadata names a file, so a direct-play
+# or subtitle request (which names only the file) can find its item.
+file_items: dict[str, str] = {}
+
+
+def remember_files(metas: list) -> None:
+    if len(file_items) > 50000:
+        file_items.clear()
+    for m in metas:
+        for media in m.get("Media") or []:
+            if media.get("id") is not None:
+                file_items[str(media["id"])] = m.get("ratingKey")
+
+
+def picks_for(s: silo.SiloSession) -> dict:
+    out = {}
+    for (ident, fid), p in _picks.items():
+        if ident == s.identity:
+            out[fid] = (p.get("audio"), p.get("subtitle", -2))
+    return out
+
+
+def pick(s: silo.SiloSession, file_id: str) -> dict:
+    return _picks.get((s.identity, str(file_id)), {})
+
+
+def json_out(data, status: int = 200) -> JSONResponse:
+    return JSONResponse(data, status_code=status)
+
+
+def _not_here(what: str):
+    raise HTTPException(501, f"{what} is not available on Silo")
+
+
+async def _paged(s: silo.SiloSession, path: str, params: dict, cap: int = 5000) -> list:
+    """Every item of a cursor-paged Silo listing (up to `cap`)."""
+    items: list = []
+    params = {**IMG, **params}
+    p = dict(params, limit=_PAGE)
+    while True:
+        data = await silo.get_json(s, path, p)
+        items.extend(data.get("items") or [])
+        nxt = (data.get("page") or {}).get("next_cursor")
+        if not nxt or not (data.get("page") or {}).get("has_more", True) or len(items) >= cap:
+            return items[:cap]
+        p = dict(params, limit=_PAGE, cursor=nxt)
+
+
+async def libraries(s: silo.SiloSession) -> list[dict]:
+    data = await silo.get_json(s, "user/libraries")
+    return [lib for lib in data.get("items") or [] if lib.get("type") in ("movies", "series")]
+
+
+def _container_window(request: Request) -> tuple[int, Optional[int]]:
+    def num(name):
+        v = request.headers.get(name) or request.query_params.get(name)
+        try:
+            return int(v) if v is not None else None
+        except ValueError:
+            return None
+    return num("X-Plex-Container-Start") or 0, num("X-Plex-Container-Size")
+
+
+async def _listing(request: Request, metas: list, enrich: bool = True, trim: bool = True,
+                   **extra) -> Response:
+    start, size = _container_window(request)
+    total = len(metas)
+    window = metas[start:start + size] if size is not None else metas[start:]
+    data = sm.container(window, totalSize=total, offset=start, **extra)
+    if enrich:
+        try:
+            await _enrich_media_container(data)
+        except Exception as e:
+            log.warning("Silo listing enrichment failed: %s", e)
+    if trim:
+        _trim_listing(data)
+    return json_out(data)
+
+
+# ---------- Identity and sections ----------
+
+@router.get("/identity")
+async def identity():
+    if not silo.configured():
+        raise HTTPException(404, "Silo is not configured")
+    info = await silo.server_info()
+    return {"MediaContainer": {"size": 0, "claimed": True, "machineIdentifier": info.get("server_id"),
+                               "version": "silo"}}
+
+
+@router.get("/")
+async def root(request: Request):
+    await silo.require_session(request)
+    info = await silo.server_info()
+    return {"MediaContainer": {"size": 0, "machineIdentifier": info.get("server_id"),
+                               "friendlyName": info.get("server_name"), "version": "silo",
+                               "transcoderVideo": True, "transcoderAudio": True}}
+
+
+@router.get("/library/sections")
+async def sections(request: Request):
+    s = await silo.require_session(request)
+    dirs = [{
+        "key": str(lib["id"]), "title": lib.get("name") or "",
+        "type": "movie" if lib["type"] == "movies" else "show",
+        "agent": "silo", "scanner": "silo", "language": "en",
+        "uuid": f"silo-{lib['id']}",
+    } for lib in await libraries(s)]
+    return {"MediaContainer": {"size": len(dirs), "Directory": dirs}}
+
+
+# Plex sort field -> key on the mapped Metadata.
+_SORT_KEYS = {
+    "addedAt": "addedAt", "titleSort": "title", "title": "title", "year": "year",
+    "originallyAvailableAt": "originallyAvailableAt", "rating": "audienceRating",
+    "audienceRating": "audienceRating", "lastViewedAt": "lastViewedAt",
+    "duration": "duration", "viewCount": "viewCount", "mdblistRating": "mdblistRating",
+}
+
+_FILTER_RE = re.compile(r"^([A-Za-z.]+?)([<>!=]*)$")
+
+
+def _sort(metas: list, sort: Optional[str]) -> list:
+    if not sort:
+        return metas
+    field, _, direction = sort.partition(":")
+    if field == "random":
+        out = list(metas)
+        random.shuffle(out)
+        return out
+    key = _SORT_KEYS.get(field, field)
+    desc = direction == "desc"
+    present = [m for m in metas if m.get(key) is not None]
+    missing = [m for m in metas if m.get(key) is None]
+    if key == "title":
+        present.sort(key=lambda m: re.sub(r"^(the|a|an)\s+", "", str(m["title"]).lower()), reverse=desc)
+    else:
+        present.sort(key=lambda m: m[key], reverse=desc)
+    return present + missing
+
+
+def _relative_time(v: str) -> Optional[float]:
+    """Plex relative dates ("-30d", "-2w") as an epoch; plain numbers pass through."""
+    m = re.fullmatch(r"-?(\d+)([smhdwy])", v)
+    if m:
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}[m.group(2)]
+        return time.time() - int(m.group(1)) * mult
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def _apply_filters(metas: list, query: list[tuple[str, str]]) -> list:
+    """Plex-style field filters (``year>=2000``, ``addedAt>>=-30d``, ``unwatched=1``),
+    applied to mapped Metadata. Unknown keys are ignored."""
+    fields = {"year": "year", "addedAt": "addedAt", "originallyAvailableAt": "originallyAvailableAt",
+              "rating": "audienceRating", "audienceRating": "audienceRating",
+              "contentRating": "contentRating", "duration": "duration", "viewCount": "viewCount",
+              "lastViewedAt": "lastViewedAt"}
+    out = metas
+    for raw_key, val in query:
+        if raw_key == "unwatched" and val in ("1", "true"):
+            out = [m for m in out if not m.get("viewCount") and
+                   (m.get("type") != "show" or (m.get("viewedLeafCount") or 0) < (m.get("leafCount") or 1))]
+            continue
+        mt = _FILTER_RE.match(raw_key)
+        if not mt:
+            continue
+        name, op = mt.group(1), mt.group(2)
+        if op and val.startswith("="):
+            # "year>=2000" in a query string parses as key "year>", value "=2000".
+            op, val = op + "=", val[1:]
+        key = fields.get(name)
+        if not key:
+            continue
+        if op in ("", "="):
+            wanted = set(val.split(","))
+            out = [m for m in out if str(m.get(key)) in wanted]
+            continue
+        num = _relative_time(val) if key in ("addedAt", "lastViewedAt") else _num(val)
+        if num is None:
+            continue
+        cmp = {">>=": lambda a: a >= num, ">=": lambda a: a >= num, ">>": lambda a: a > num,
+               ">": lambda a: a > num, "<<=": lambda a: a <= num, "<=": lambda a: a <= num,
+               "<<": lambda a: a < num, "<": lambda a: a < num,
+               "!=": lambda a: a != num}.get(op)
+        if cmp:
+            out = [m for m in out if _num(m.get(key)) is not None and cmp(_num(m.get(key)))]
+    return out
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        if isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+            return float(v.replace("-", ""))
+        return None
+
+
+async def section_items(s: silo.SiloSession, library_id: str, plex_type: Optional[str] = None,
+                        genre: Optional[str] = None, person: Optional[str] = None) -> list:
+    """Every item of a library (or of every library for id "0") as Plex Metadata, cached briefly."""
+    key = (s.identity, library_id, plex_type, genre, person)
+    hit = _list_cache.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    libs = await libraries(s)
+    targets = libs if library_id in ("0", "all") else [lib for lib in libs if str(lib["id"]) == library_id]
+    if not targets:
+        raise HTTPException(404, "No such library")
+    metas: list = []
+    for lib in targets:
+        stype = {"1": "movie", "2": "series", "3": "season", "4": "episode"}.get(plex_type or "")
+        if not stype:
+            stype = "movie" if lib["type"] == "movies" else "series"
+        if stype == "movie" and lib["type"] != "movies":
+            continue
+        if stype in ("series", "episode", "season") and lib["type"] != "series":
+            continue
+        params: dict = {"library_id": lib["id"], "type": stype, "skip_total": "true"}
+        if genre:
+            params["genre"] = genre
+        if person:
+            params = {"source": "person", "person_id": person, "library_id": lib["id"]}
+        items = await _paged(s, "catalog", params)
+        metas.extend(sm.metadata(i, library_id=str(lib["id"])) for i in items)
+    if len(_list_cache) > 256:
+        _list_cache.clear()
+    _list_cache[key] = (time.time() + _LIST_TTL, metas)
+    return metas
+
+
+@router.get("/library/sections/{key}/all")
+async def section_all(key: str, request: Request):
+    s = await silo.require_session(request)
+    q = request.query_params
+    metas = await section_items(s, key, q.get("type"), genre=q.get("genre") or None,
+                                person=q.get("actor") or q.get("director") or None)
+    skip = {"type", "sort", "genre", "actor", "director", "includeGuids", "X-Plex-Token",
+            "X-Plex-Container-Start", "X-Plex-Container-Size"}
+    metas = _apply_filters(metas, [(k, v) for k, v in q.multi_items()
+                                   if k not in skip and not k.startswith("X-Plex")])
+    metas = _sort(metas, q.get("sort"))
+    resp = await _listing(request, metas, librarySectionID=key)
+    if q.get("sort", "").startswith("mdblistRating"):
+        # The rating is injected during enrichment, so sort again afterwards.
+        import json as _json
+        data = _json.loads(resp.body)
+        data["MediaContainer"]["Metadata"] = _sort(data["MediaContainer"]["Metadata"], q.get("sort"))
+        return json_out(data)
+    return resp
+
+
+@router.get("/library/sections/{key}/genre")
+async def section_genres(key: str, request: Request):
+    s = await silo.require_session(request)
+    params = {"skip_technical": "true"}
+    if key not in ("0", "all"):
+        params["library_id"] = key
+    data = await silo.get_json(s, "catalog/filters", params)
+    dirs = [{"key": g, "title": g, "fastKey": f"/library/sections/{key}/all?genre={quote(g)}"}
+            for g in data.get("genres") or []]
+    return {"MediaContainer": {"size": len(dirs), "Directory": dirs}}
+
+
+@router.get("/library/sections/{key}/collections")
+async def section_collections(key: str, request: Request):
+    s = await silo.require_session(request)
+    data = await silo.get_json(s, f"library/{key}/collections")
+    metas = [{"ratingKey": f"collection-{c.get('id')}", "key": f"/library/collections/collection-{c.get('id')}/children",
+              "type": "collection", "title": c.get("name") or c.get("title") or "",
+              "thumb": sm.art_path(c.get("poster_url")), "childCount": c.get("item_count"),
+              "librarySectionID": key}
+             for c in data.get("items") or []]
+    return sm.container([{k: v for k, v in m.items() if v is not None} for m in metas])
+
+
+async def collection_items(s: silo.SiloSession, rating_key: str) -> list:
+    cid = rating_key.removeprefix("collection-")
+    for lib in await libraries(s):
+        try:
+            items = await _paged(s, f"library/{lib['id']}/collections/{cid}/items", {})
+        except HTTPException as e:
+            if e.status_code == 404:
+                continue
+            raise
+        return [sm.metadata(i, library_id=str(lib["id"])) for i in items]
+    raise HTTPException(404, "No such collection")
+
+
+@router.get("/library/collections/{rating_key}/children")
+@router.get("/library/collections/{rating_key}/items")
+async def collection_children(rating_key: str, request: Request):
+    s = await silo.require_session(request)
+    return await _listing(request, await collection_items(s, rating_key))
+
+
+# ---------- Metadata ----------
+
+async def season_key_for(s: silo.SiloSession, series_id: str, number) -> Optional[str]:
+    try:
+        data = await silo.get_json(s, f"catalog/series/{series_id}/seasons")
+    except HTTPException:
+        return None
+    for season in data.get("items") or []:
+        if season.get("season_number") == number:
+            return str(season.get("content_id"))
+    return None
+
+
+async def item_metadata(s: silo.SiloSession, rating_key: str, on_deck: bool = False) -> dict:
+    """One item as full Plex Metadata (Media/Part/Stream included)."""
+    item = await silo.get_json(s, f"catalog/items/{quote(rating_key, safe='')}")
+    season_key = None
+    if item.get("type") == "episode" and item.get("series_id"):
+        season_key = await season_key_for(s, item["series_id"], item.get("season_number"))
+    m = sm.metadata(item, detail=True, season_key=season_key, picks=picks_for(s))
+    remember_files([m])
+    if item.get("type") == "series":
+        try:
+            seasons = (await silo.get_json(s, f"catalog/series/{quote(rating_key, safe='')}/seasons")).get("items") or []
+            m["childCount"] = len([x for x in seasons if x.get("season_number")])
+        except HTTPException:
+            pass
+        if on_deck and item.get("play_content_id"):
+            try:
+                nxt = await item_metadata(s, str(item["play_content_id"]))
+                m["OnDeck"] = {"Metadata": nxt}
+            except HTTPException:
+                pass
+    return m
+
+
+@router.get("/library/metadata/{rating_key}")
+async def metadata(rating_key: str, request: Request):
+    s = await silo.require_session(request)
+    if rating_key.startswith("collection-"):
+        return sm.container([{"ratingKey": rating_key, "type": "collection", "title": ""}])
+    m = await item_metadata(s, unquote(rating_key), on_deck=request.query_params.get("includeOnDeck") == "1")
+    data = sm.container([m])
+    await _enrich_media_container(data)
+    await save_folds()
+    return json_out(data)
+
+
+@router.get("/library/metadata/{rating_key}/children")
+async def children(rating_key: str, request: Request):
+    s = await silo.require_session(request)
+    rk = unquote(rating_key)
+    if rk.startswith("collection-"):
+        return await _listing(request, await collection_items(s, rk))
+    item = await silo.get_json(s, f"catalog/items/{quote(rk, safe='')}")
+    if item.get("type") == "series":
+        data = await silo.get_json(s, f"catalog/series/{quote(rk, safe='')}/seasons", IMG)
+        metas = [sm.metadata(dict(x, type="season", series_id=rk, series_title=item.get("title")),
+                             series=item) for x in data.get("items") or []]
+        return await _listing(request, metas, enrich=False, trim=False,
+                              key=rk, parentTitle=item.get("title"), viewGroup="season")
+    if item.get("type") == "season":
+        series = {"content_id": item.get("series_id"), "title": item.get("series_title")}
+        try:
+            series = await silo.get_json(s, f"catalog/items/{quote(str(item['series_id']), safe='')}")
+        except (HTTPException, KeyError):
+            pass
+        data = await silo.get_json(s, f"catalog/items/{quote(rk, safe='')}/episodes", IMG)
+        metas = [sm.metadata(dict(x, type="episode"), season_key=rk, series=series)
+                 for x in data.get("items") or []]
+        for m in metas:
+            m["parentThumb"] = m.get("parentThumb") or sm.art_path(item.get("poster_url"))
+        metas.sort(key=lambda m: m.get("index") or 0)
+        remember_files(metas)
+        return await _listing(request, metas, enrich=False, trim=False, key=rk,
+                              parentIndex=item.get("season_number"), viewGroup="episode")
+    return await _listing(request, [])
+
+
+@router.get("/library/onDeck")
+async def on_deck(request: Request):
+    s = await silo.require_session(request)
+    data = await silo.get_json(s, "home/sections", {"item_limit": 40, **IMG})
+    metas = []
+    for sec in data.get("sections") or []:
+        if sec.get("section_type") == "continue_watching":
+            metas = [sm.metadata(i) for i in sec.get("items") or []]
+            break
+    return await _listing(request, metas, trim=False)
+
+
+@router.get("/hubs/search")
+async def hubs_search(request: Request):
+    s = await silo.require_session(request)
+    q = (request.query_params.get("query") or "").strip()
+    limit = min(int(request.query_params.get("limit") or 50), 100)
+    if not q:
+        return {"MediaContainer": {"size": 0, "Hub": []}}
+    found, people = await asyncio.gather(
+        silo.get_json(s, "catalog", {"q": q, "type": "video", "limit": limit, **IMG}),
+        silo.get_json(s, "catalog/people", {"q": q, "limit": 10, "media_scope": "video"}),
+    )
+    metas = [sm.metadata(i) for i in found.get("items") or []]
+    hubs = []
+    for t, title in (("movie", "Movies"), ("show", "Shows")):
+        group = [m for m in metas if m["type"] == t]
+        if group:
+            hubs.append({"type": t, "hubIdentifier": t, "title": title, "size": len(group),
+                         "Metadata": group})
+    actors = [{"id": sm._small_id(p.get("id")), "tag": p.get("name"), "thumb": p.get("photo_url"),
+               "key": f"/library/sections/0/all?actor={p.get('id')}", "type": "tag", "tagType": 6}
+              for p in people.get("items") or []]
+    if actors:
+        hubs.append({"type": "actor", "hubIdentifier": "actor", "title": "Actors",
+                     "size": len(actors), "Directory": actors})
+    data = {"MediaContainer": {"size": len(hubs), "Hub": hubs}}
+    await _enrich_media_container(data)
+    return json_out(data)
+
+
+@router.get("/status/sessions")
+async def status_sessions(request: Request):
+    await silo.require_session(request)
+    return {"MediaContainer": {"size": 0, "Metadata": []}}
+
+
+# ---------- Watched state and stream choices ----------
+
+def _key_param(request: Request) -> str:
+    rk = request.query_params.get("key") or request.query_params.get("ratingKey") or ""
+    rk = rk.rsplit("/", 1)[-1] if rk.startswith("/library/metadata/") else rk
+    if not rk:
+        raise HTTPException(400, "key required")
+    return unquote(rk)
+
+
+@router.api_route("/:/scrobble", methods=["GET", "PUT"])
+async def scrobble(request: Request):
+    s = await silo.require_session(request)
+    await silo.call(s, "POST", f"watched/{quote(_key_param(request), safe='')}")
+    _list_cache.clear()
+    return Response(status_code=200)
+
+
+@router.api_route("/:/unscrobble", methods=["GET", "PUT"])
+async def unscrobble(request: Request):
+    s = await silo.require_session(request)
+    await silo.call(s, "DELETE", f"watched/{quote(_key_param(request), safe='')}")
+    _list_cache.clear()
+    return Response(status_code=200)
+
+
+@router.put("/actions/removeFromContinueWatching")
+async def remove_from_continue_watching(request: Request):
+    s = await silo.require_session(request)
+    await silo.call(s, "DELETE", f"progress/{quote(_key_param(request), safe='')}/position",
+                    ok=(200, 204, 404))
+    return Response(status_code=200)
+
+
+@router.put("/library/parts/{part_id}")
+async def select_streams(part_id: str, request: Request):
+    """Remember the viewer's audio/subtitle choice for a file (Plex keeps it per
+    part on the server; we keep it per profile and apply it on the next start)."""
+    s = await silo.require_session(request)
+    q = request.query_params
+    p = dict(pick(s, part_id))
+    if "audioStreamID" in q:
+        d = await decode_stream(q["audioStreamID"])
+        if d and d[1] == "audio":
+            p["audio"] = d[2]
+    if "subtitleStreamID" in q:
+        d = await decode_stream(q["subtitleStreamID"])
+        p["subtitle"] = d[2] if d and d[1] == "subtitle" else -1
+    if len(_picks) > 20000:
+        _picks.clear()
+    _picks[(s.identity, str(part_id))] = p
+    return Response(status_code=200)
+
+
+# ---------- Images ----------
+
+_ART_PASS = {"content-type", "cache-control", "etag", "last-modified", "expires"}
+
+
+async def _proxy_image(url: str, headers: Optional[dict] = None) -> Response:
+    try:
+        r = await http_client().get(url, headers=headers or {}, timeout=20)
+    except Exception as e:
+        raise HTTPException(502, f"Image fetch failed: {e}")
+    out = {k: v for k, v in r.headers.items() if k.lower() in _ART_PASS}
+    out.setdefault("Cache-Control", "public, max-age=86400")
+    return Response(content=r.content, status_code=r.status_code, headers=out)
+
+
+@router.get("/art/{path:path}")
+async def art(path: str, request: Request):
+    if not silo.configured():
+        raise HTTPException(404, "Silo is not configured")
+    qs = request.url.query
+    return await _proxy_image(silo.api_url(f"artwork/{path}") + (f"?{qs}" if qs else ""))
+
+
+@router.get("/avatar")
+async def avatar(u: str, request: Request):
+    if not silo.configured() or not u.startswith("/api/v2/"):
+        raise HTTPException(404, "Not found")
+    s = await silo.session_for(silo.token_from(request))
+    return await _proxy_image(silo.api_url(u), s.headers() if s else None)
+
+
+_IMAGE_HOSTS = ("image.tmdb.org", "artworks.thetvdb.com", "assets.fanart.tv")
+
+
+@router.get("/photo/:/transcode")
+async def photo_transcode(request: Request):
+    """Plex's image transcoder. Silo already serves sized images, so this proxies
+    the `url` target as is (width/height/format are not applied)."""
+    if not silo.configured():
+        raise HTTPException(404, "Silo is not configured")
+    url = request.query_params.get("url") or ""
+    if url.startswith("/art/"):
+        rest = url[len("/art/"):]
+        return await _proxy_image(silo.api_url(f"artwork/{rest}"))
+    if url.startswith("/api/v2/artwork/"):
+        return await _proxy_image(silo.api_url(url))
+    host = urlsplit(url).hostname or ""
+    if url.startswith("https://") and host in _IMAGE_HOSTS:
+        return await _proxy_image(url)
+    raise HTTPException(404, "Unknown image")
+
+
+# ---------- Plex-only features ----------
+
+@router.api_route("/library/metadata/{rating_key}/posters", methods=["GET", "POST"])
+@router.put("/library/metadata/{rating_key}/poster")
+async def posters(rating_key: str):
+    _not_here("Poster selection")
+
+
+@router.api_route("/library/metadata/{rating_key}/subtitles", methods=["GET", "PUT"])
+async def online_subtitles(rating_key: str):
+    _not_here("Online subtitle search")
+
+
+@router.api_route("/library/collections", methods=["POST"])
+@router.api_route("/library/collections/{rating_key}/items", methods=["PUT"])
+@router.api_route("/library/collections/{rating_key}/items/{item}", methods=["DELETE"])
+async def collection_edits(rating_key: str = "", item: str = ""):
+    _not_here("Editing collections")
+
+
+# ---------- plex.tv equivalents ----------
+
+@router.get("/watchlist")
+async def watchlist(request: Request):
+    s = await silo.require_session(request)
+    items = await _paged(s, "catalog", {"source": "watchlist"})
+    return await _listing(request, [sm.metadata(i) for i in items], trim=False)
+
+
+@router.put("/watchlist/{rating_key}")
+async def watchlist_add(rating_key: str, request: Request):
+    s = await silo.require_session(request)
+    await silo.call(s, "PUT", f"watchlist/{quote(unquote(rating_key), safe='')}")
+    return {"ok": True}
+
+
+@router.delete("/watchlist/{rating_key}")
+async def watchlist_remove(rating_key: str, request: Request):
+    s = await silo.require_session(request)
+    await silo.call(s, "DELETE", f"watchlist/{quote(unquote(rating_key), safe='')}", ok=(200, 204, 404))
+    return {"ok": True}
+
+
+# plex.tv autoSelectSubtitle: 0 manually, 1 shown with foreign audio, 2 always.
+_MODE_TO_AUTO = {"always": 2, "auto": 1, "forced": 1, "forced_only": 1, "default": 1, "off": 0}
+_AUTO_TO_MODE = {0: "off", 1: "auto", 2: "always"}
+
+
+async def _profile(s: silo.SiloSession) -> dict:
+    data = await silo.get_json(s, "profiles")
+    for p in data.get("items") or []:
+        if str(p.get("id")) == s.profile_id:
+            return p
+    raise HTTPException(404, "Profile not found")
+
+
+def _profile_out(p: dict) -> dict:
+    lang = sm.lang_fields(p.get("subtitle_language"))
+    return {
+        "defaultSubtitleLanguage": lang.get("languageCode") or "",
+        "autoSelectSubtitle": _MODE_TO_AUTO.get(p.get("subtitle_mode") or "", 1),
+        "defaultAudioLanguage": sm.lang_fields(p.get("language")).get("languageCode") or "",
+    }
+
+
+@router.get("/account/profile")
+async def account_profile(request: Request):
+    s = await silo.require_session(request)
+    return _profile_out(await _profile(s))
+
+
+@router.put("/account/profile")
+async def account_profile_put(request: Request):
+    """Same inputs as plex.tv's /api/v2/user/profile (query or form or JSON)."""
+    s = await silo.require_session(request)
+    values = dict(request.query_params)
+    body = await request.body()
+    if body:
+        ctype = request.headers.get("content-type", "")
+        if "json" in ctype:
+            try:
+                values.update(await request.json())
+            except ValueError:
+                pass
+        else:
+            values.update(dict(parse_qsl(body.decode("utf-8", "replace"))))
+    patch = {}
+    if "defaultSubtitleLanguage" in values:
+        patch["subtitle_language"] = sm.to_iso1(values["defaultSubtitleLanguage"]) or ""
+    if "autoSelectSubtitle" in values:
+        try:
+            patch["subtitle_mode"] = _AUTO_TO_MODE.get(int(values["autoSelectSubtitle"]), "auto")
+        except (TypeError, ValueError):
+            pass
+    if patch:
+        await silo.call(s, "PATCH", f"profiles/{s.profile_id}", json_body=patch)
+    return _profile_out(await _profile(s))
+
+
+# ---------- CORS ----------
+
+_CORS = [
+    (b"access-control-allow-origin", b"*"),
+    (b"access-control-allow-methods", b"GET, HEAD, POST, PUT, DELETE, OPTIONS"),
+    (b"access-control-allow-headers", b"*"),
+    (b"access-control-expose-headers",
+     b"Content-Range, Content-Length, Accept-Ranges, Content-Type, ETag"),
+    (b"access-control-max-age", b"86400"),
+]
+
+
+def _is_gateway_path(path: str) -> bool:
+    return path.startswith("/silo/") or path == "/silo" or path.startswith("/poptonium/silo")
+
+
+class GatewayCORS:
+    """Any origin may read the gateway (the Cast receiver and web players fetch
+    JSON, playlists, segments, subtitles and art cross-origin). No credentials:
+    the token travels in the URL or a header, never a cookie."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not _is_gateway_path(scope.get("path", "")):
+            return await self.app(scope, receive, send)
+        if scope["method"] == "OPTIONS":
+            await send({"type": "http.response.start", "status": 204, "headers": list(_CORS)})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send_cors(message):
+            if message["type"] == "http.response.start":
+                drop = {k for k, _ in _CORS}
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() not in drop]
+                message = dict(message, headers=headers + list(_CORS))
+            await send(message)
+
+        await self.app(scope, receive, send_cors)

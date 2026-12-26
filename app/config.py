@@ -160,6 +160,9 @@ CONFIG_KEYS = (
     # HolyArrs (optional): an alternative request backend. In-app requests go to
     # it instead of Overseerr only when REQUESTS_BACKEND is "holyarrs".
     "HOLYARRS_URL", "HOLYARRS_API_KEY", "REQUESTS_BACKEND",
+    # Silo (optional): a second media server the apps reach through the gateway
+    # at /silo. Empty means no Silo; Plex stays the default either way.
+    "SILO_URL",
     "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_USERNAME", "OPENSUBTITLES_PASSWORD",
     # Share links (optional): this service's internet address, e.g.
     # https://plex.example.com/poptonium. Without it sharing is off.
