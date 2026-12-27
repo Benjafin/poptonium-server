@@ -8,6 +8,24 @@ way.
 The apps keep their Plex code: they point their server URL at `<backend>/silo`, and the
 gateway answers the Plex Media Server calls they make from Silo's `/api/v2`.
 
+## Which sign-in the apps use
+
+The admin decides whether the apps sign in with Plex, Silo or both: admin page,
+**Integrations**, **Silo** card, **The apps sign in with**, then **Save**. The same setting
+is `AUTH_PROVIDER` (`plex`, `silo` or `both`; empty means both), which the environment seeds
+on first start like the other keys. Silo only can't be saved without a Silo URL (and the
+Silo URL can't be cleared while Silo is the only sign-in).
+
+- `GET /capabilities` reports it as `"auth_provider": "plex" | "silo" | "both"`, so the apps
+  offer only the allowed sign-in.
+- **Silo only:** any call carrying a Plex token (gated endpoints and the `/plex` proxy)
+  answers 403 `{"error": "auth_provider_mismatch", "required": "silo"}`.
+- **Plex only:** any call carrying a Silo token (`/silo/*` including media, and gated
+  endpoints) and `POST /silo/auth/login` answer 403
+  `{"error": "auth_provider_mismatch", "required": "plex"}`.
+- Never affected: open endpoints (`/capabilities`, `/health`, `/silo/identity`, public share
+  pages), `POST /silo/auth/logout` (signing out always works), and the admin page.
+
 ## Sign-in
 
 `POST /silo/auth/login {username, password, profile_id?, pin?, device_name?, device_id?}`

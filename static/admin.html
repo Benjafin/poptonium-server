@@ -1564,7 +1564,8 @@ const CORE_FIELDS = {
   holyarrs:[{k:"HOLYARRS_URL",label:"URL",ph:"http://holyarrs:6262"},{k:"HOLYARRS_API_KEY",label:"API key",secret:true},
             {k:"REQUESTS_BACKEND",label:"Use HolyArrs for in-app requests instead of Overseerr",check:"holyarrs"},
             {k:"HOLYARRS_FORWARD_AUTH",label:"Credit Plex users' requests to them (HolyArrs trusted-proxy sign-in)",check:"on"}],
-  silo:[{k:"SILO_URL",label:"Silo URL (optional second media server for the apps)",ph:"http://silo:8080"}],
+  silo:[{k:"SILO_URL",label:"Silo URL (optional second media server for the apps)",ph:"http://silo:8080"},
+        {k:"AUTH_PROVIDER",label:"The apps sign in with",select:[["both","Plex or Silo"],["plex","Plex only"],["silo","Silo only"]]}],
   opensubtitles:[{k:"OPENSUBTITLES_API_KEY",label:"API key",secret:true},{k:"OPENSUBTITLES_USERNAME",label:"Username"},{k:"OPENSUBTITLES_PASSWORD",label:"Password",secret:true}],
   sharing:SHARING_FIELDS,
 };
@@ -1581,6 +1582,8 @@ function coreIntegCard(def, s, cfg){
     if(f.check) return `<label class="auth-field" style="margin-bottom:10px;display:flex;gap:8px;align-items:center">
       <input id="ci-${def.key}-${f.k}" type="checkbox" ${cfg[f.k]===f.check?"checked":""} style="width:auto">
       <span style="margin:0">${esc(f.label)}</span></label>`;
+    if(f.select) return `<label class="auth-field" style="margin-bottom:10px"><span>${esc(f.label)}</span>
+      <select id="ci-${def.key}-${f.k}">${f.select.map(([v,t])=>`<option value="${v}" ${(cfg[f.k]||f.select[0][0])===v?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`;
     const val = f.secret ? "" : (cfg[f.k]||"");
     const ph = f.secret ? (isSet ? "Saved. Leave blank to keep it" : `Paste your ${/^[A-Z]{2}/.test(f.label) ? f.label : f.label.toLowerCase()}`) : (f.ph||"");
     return `<label class="auth-field" style="margin-bottom:10px"><span>${esc(f.label)}</span>

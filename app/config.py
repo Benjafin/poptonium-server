@@ -165,6 +165,8 @@ CONFIG_KEYS = (
     # Silo (optional): a second media server the apps reach through the gateway
     # at /silo. Empty means no Silo; Plex stays the default either way.
     "SILO_URL",
+    # Which sign-in the apps may use: plex, silo or both (empty means both).
+    "AUTH_PROVIDER",
     "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_USERNAME", "OPENSUBTITLES_PASSWORD",
     # Share links (optional): this service's internet address, e.g.
     # https://plex.example.com/poptonium. Without it sharing is off.

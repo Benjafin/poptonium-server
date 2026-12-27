@@ -220,9 +220,12 @@ def token_from(request: Request) -> Optional[str]:
 
 
 async def require_session(request: Request) -> SiloSession:
-    """Dependency for the gateway: the caller's Silo session, or 401."""
+    """Dependency for the gateway: the caller's Silo session, or 401 (403 when the
+    admin allows Plex sign-in only)."""
     if not configured():
         raise HTTPException(404, "Silo is not configured")
+    from . import auth_provider
+    auth_provider.require_silo_allowed()
     s = await session_for(token_from(request))
     if s is None:
         raise HTTPException(401, "Sign in to Silo again")
@@ -334,6 +337,8 @@ async def silo_login(body: LoginBody):
     ``profile_id`` (and ``pin`` for a locked profile)."""
     if not configured():
         raise HTTPException(404, "Silo is not configured")
+    from . import auth_provider
+    auth_provider.require_silo_allowed()
     device_id = body.device_id or str(uuid.uuid4())
     dev_headers = {"X-Silo-Device-Id": device_id[:128],
                    "X-Silo-Device-Name": (body.device_name or "Poptonium")[:120],

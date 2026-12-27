@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
-from . import silo
+from . import auth_provider, silo
 from . import silo_map as sm
 from .config import log
 from .db import get_db
@@ -739,6 +739,8 @@ async def art(path: str, request: Request):
 async def avatar(u: str, request: Request):
     if not silo.configured() or not u.startswith("/api/v2/"):
         raise HTTPException(404, "Not found")
+    if silo.is_gateway_token(silo.token_from(request)):
+        auth_provider.require_silo_allowed()
     s = await silo.session_for(silo.token_from(request))
     return await _proxy_image(silo.api_url(u), s.headers() if s else None)
 
@@ -814,7 +816,10 @@ async def _serve_art(request: Request, rk: str, field: str) -> Response:
         width = int(float(request.query_params.get("width") or 0)) or None
     except ValueError:
         width = None
-    s = await silo.session_for(silo.token_from(request))
+    token = silo.token_from(request)
+    if silo.is_gateway_token(token):
+        auth_provider.require_silo_allowed()
+    s = await silo.session_for(token)
     url = await resolve_art(s, unquote(rk), field, width)
     if not url:
         raise HTTPException(404 if s else 401, "Artwork unavailable")

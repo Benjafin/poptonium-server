@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from . import holyarrs
+from . import auth_provider, holyarrs
 from . import silo
 from . import scheduler as scheduler_mod
 from . import section_templates
@@ -279,6 +279,11 @@ async def admin_config_put(patch: dict):
         if k in SECRET_KEYS and (v is None or v == ""):
             continue  # unchanged secret
         clean[k] = v
+    if "AUTH_PROVIDER" in clean:
+        clean["AUTH_PROVIDER"] = str(clean["AUTH_PROVIDER"] or "").strip().lower()
+    problem = auth_provider.validate({**settings._values, **clean})
+    if problem:
+        raise HTTPException(400, problem)
     settings.update(clean)
     _apply_config_effects()
     return settings.as_masked()

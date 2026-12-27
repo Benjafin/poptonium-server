@@ -23,7 +23,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from . import silo
+from . import auth_provider, silo
 from .auth import require_admin
 from .db import get_db, meta_get, meta_set
 from .ratings import get_rating_config
@@ -182,6 +182,8 @@ async def cast_screen(request: Request):
     scope = ""
     token = request.headers.get("X-Plex-Token") or request.query_params.get("X-Plex-Token")
     if request.query_params.get("server") == "silo" or silo.is_gateway_token(token):
+        if silo.is_gateway_token(token):
+            auth_provider.require_silo_allowed()
         session = await silo.session_for(token)
         if session is None:
             raise HTTPException(401, "A Silo gateway token is required")

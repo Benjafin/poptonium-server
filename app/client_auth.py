@@ -22,7 +22,7 @@ from typing import Optional
 
 from fastapi import HTTPException, Request
 
-from . import silo
+from . import auth_provider, silo
 from .config import PLEX_TV_USER_URL, log, settings
 from .http_client import http_client
 from .plex import plex_configured
@@ -263,9 +263,12 @@ async def require_plex_user(request: Request) -> None:
     or a live Silo gateway token."""
     token = _extract_plex_token(request)
     if silo.is_gateway_token(token):
+        auth_provider.require_silo_allowed()
         if await silo.session_for(token) is None:
             raise HTTPException(401, "Sign in to Silo again")
         return
+    if token:
+        auth_provider.require_plex_allowed()
     if not plex_configured():
         raise HTTPException(503, "Client authentication unavailable: Plex not configured")
     if not token or not await validate_plex_token(token):
@@ -285,10 +288,13 @@ async def require_plex_account(request: Request) -> str:
     never on a client-supplied id (this is what closes the IDOR)."""
     token = _extract_plex_token(request)
     if silo.is_gateway_token(token):
+        auth_provider.require_silo_allowed()
         session = await silo.session_for(token)
         if session is None:
             raise HTTPException(401, "Sign in to Silo again")
         return session.identity
+    if token:
+        auth_provider.require_plex_allowed()
     account_id = await plex_account_id(token) if token else None
     if not account_id:
         raise HTTPException(401, "A valid Plex account token is required")

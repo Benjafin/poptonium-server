@@ -12,7 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from . import silo
+from . import auth_provider, silo
 from .auth import require_admin
 from .config import SECTION_SCHEMA_VERSION, degrade_config, section_min_version
 from .db import get_db
@@ -106,6 +106,7 @@ async def resolved_sections(request: Request):
     token = (request.headers.get("X-Plex-Token") or request.query_params.get("X-Plex-Token"))
     if silo.is_gateway_token(token):
         # A Silo caller: resolve through the gateway, as their profile.
+        auth_provider.require_silo_allowed()
         session = await silo.session_for(token)
         if session is None:
             raise HTTPException(401, "Sign in to Silo again")

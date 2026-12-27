@@ -13,6 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import auth_provider
 from . import scheduler as scheduler_mod
 from .auth import require_admin
 from .config import log, settings
@@ -57,6 +58,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="poptonium", lifespan=lifespan)
+auth_provider.install(app)
 
 # The Poptonium Cast receiver is a web page (https://poptonium.app/cast/) that reads
 # its idle screen, ratings and sections from the browser; allow that origin (and local

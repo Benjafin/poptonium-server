@@ -20,7 +20,7 @@ from .plugins import all_plugins, probe_plugin
 from .share import sharing_enabled
 
 from .cast_subtitles import ffmpeg_path
-from . import silo
+from . import auth_provider, silo
 
 router = APIRouter()
 
@@ -69,6 +69,8 @@ async def capabilities():
         "opensubtitles_configured": opensubtitles_configured() and plex_configured(),
         "plugins": plugin_caps,
         "silo": await _silo_caps(),
+        # Which sign-in the apps may offer: "plex", "silo" or "both".
+        "auth_provider": auth_provider.current(),
     }
 
 

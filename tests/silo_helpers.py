@@ -37,7 +37,9 @@ async def make_session(token: str = TOKEN, expiry_in: float = 3600, profile_toke
 
 
 def client_for(*routers) -> httpx.AsyncClient:
+    from app import auth_provider
     app = FastAPI()
+    auth_provider.install(app)
     for r in routers:
         app.include_router(r)
     return httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://t")
