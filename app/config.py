@@ -160,8 +160,6 @@ CONFIG_KEYS = (
     # HolyArrs (optional): an alternative request backend. In-app requests go to
     # it instead of Overseerr only when REQUESTS_BACKEND is "holyarrs".
     "HOLYARRS_URL", "HOLYARRS_API_KEY", "REQUESTS_BACKEND",
-    # "on": credit Plex users' asks to them through HolyArrs' trusted-proxy sign-in.
-    "HOLYARRS_FORWARD_AUTH",
     # Silo (optional): a second media server the apps reach through the gateway
     # at /silo. Empty means no Silo; Plex stays the default either way.
     "SILO_URL",

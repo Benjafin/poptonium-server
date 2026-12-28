@@ -30,13 +30,6 @@ async def _ha(monkeypatch, silo_on):
     finally:
         await db.close()
 
-    async def plex_identity(token):
-        return {"plex_id": 4242, "email": "p@example.com", "username": "pat,x"} if token == "plex-tok" else None
-    monkeypatch.setattr("app.client_auth.resolve_caller_identity", plex_identity)
-
-
-async def _no_sleep(_):
-    return None
 
 
 def _owner_ask():
@@ -114,77 +107,31 @@ async def test_silo_sign_in_refused_or_unreachable():
     assert await hp.person_for(TOKEN) is None
 
 
-# ---------- Plex (trusted-proxy sign-in) ----------
+# ---------- Plex callers and failures ----------
 
-def _forward(status=200, **kw):
-    if status == 200:
-        resp = httpx.Response(200, json={"name": "pat", "csrf": "csrf-1"}, headers=OK_SESSION)
-    else:
-        resp = httpx.Response(status, json={"error": "this identity is not allowed to sign in"})
-    return respx.post(f"{HA}/auth/forward/login").mock(return_value=resp, **kw)
-
-
-async def test_plex_needs_the_switch():
-    assert not hp.forward_enabled()
-    assert await hp.plex_session(1, "pat") is None
+@respx.mock
+async def test_plex_callers_ask_with_the_owner_key():
+    owner = _owner_ask()
     assert await hp.person_for("plex-tok") is None
-
-
-@respx.mock
-async def test_plex_proxy_sign_in_then_ask_as_them(monkeypatch):
-    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
-    login = _forward()
-    person = _person_ask()
-    owner = _owner_ask()
     r = await _request("plex-tok")
-    assert r.json()["detail"]["by"] == "person" and not owner.called
-    sent = login.calls[0].request.headers
-    assert sent["Remote-User"] == "plex:4242" and sent["Remote-Name"] == "patx"  # commas are refused by HolyArrs
-    assert person.calls[0].request.headers["Cookie"] == "holyarrs_session=sess-1"
-    await _request("plex-tok")
-    assert login.call_count == 1  # the session is kept
-
-
-@respx.mock
-async def test_plex_proxy_refused_falls_back_and_waits(monkeypatch):
-    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
-    login = _forward(status=403)
-    owner = _owner_ask()
-    assert (await _request("plex-tok")).json()["detail"]["by"] == "owner"
-    assert (await _request("plex-tok")).json()["detail"]["by"] == "owner"
-    assert login.call_count == 1 and owner.call_count == 2  # not retried within the hour
-    assert (await hp._get("plex:4242"))["failed_until"] > 0
-    login.mock(side_effect=httpx.ConnectError("x"))
-    assert await hp.plex_session(4242, None, force=True) is None
-    assert (await _request("other-tok")).json()["detail"]["by"] == "owner"  # no Plex identity
-
-
-@respx.mock
-async def test_plex_session_ended_signs_in_again(monkeypatch):
-    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
-    await hp._put("plex:4242", {"holyarrs_session": "old"}, "csrf-old")
-    respx.post(f"{HA}/asks", headers={"X-CSRF-Token": "csrf-old"}).mock(return_value=httpx.Response(401))
-    _forward()
-    person = _person_ask()
-    r = await _request("plex-tok")
-    assert r.json()["detail"]["by"] == "person" and person.called
+    assert r.json()["detail"]["by"] == "owner" and owner.called
 
 
 @respx.mock
 async def test_person_ask_errors_use_the_owner_key(monkeypatch):
-    monkeypatch.setitem(settings._values, "HOLYARRS_FORWARD_AUTH", "on")
-    await hp._put("plex:4242", {"holyarrs_session": "s"}, "csrf-1")
+    await make_session()
+    await hp._put("silo:7", {"holyarrs_session": "s"}, "csrf-1")
     route = _person_ask(status=422)
     owner = _owner_ask()
-    assert (await _request("plex-tok")).json()["detail"]["by"] == "owner"
+    assert (await _request(TOKEN)).json()["detail"]["by"] == "owner"
     route.mock(side_effect=httpx.ConnectError("x"))
-    assert (await _request("plex-tok")).json()["detail"]["by"] == "owner"
+    assert (await _request(TOKEN)).json()["detail"]["by"] == "owner"
     assert owner.call_count == 2
 
     async def boom(token):
         raise RuntimeError("x")
     monkeypatch.setattr(hp, "person_for", boom)
-    assert await hp.ask("plex-tok", {}) is None
+    assert await hp.ask(TOKEN, {}) is None
 
 
 async def test_no_token_no_person():

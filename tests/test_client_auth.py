@@ -29,11 +29,11 @@ async def test_plex_user_identity_parses_id_and_email():
         return_value=httpx.Response(200, json={"id": 4242, "email": "Ada@Example.com", "uuid": "u1"})
     )
     identity = await client_auth.plex_user_identity("tok")
-    assert {k: identity[k] for k in ("plex_id", "email")} == {"plex_id": 4242, "email": "ada@example.com"}  # email lowercased
+    assert identity == {"plex_id": 4242, "email": "ada@example.com"}  # email lowercased
 
 
 @respx.mock
 async def test_plex_user_identity_missing_email_is_none():
     respx.get(PLEX_TV_USER_URL).mock(return_value=httpx.Response(200, json={"id": 5, "email": ""}))
     identity = await client_auth.plex_user_identity("tok")
-    assert {k: identity[k] for k in ("plex_id", "email")} == {"plex_id": 5, "email": None}
+    assert identity == {"plex_id": 5, "email": None}

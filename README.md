@@ -168,7 +168,7 @@ Configuration lives in `/data/config.json` and is managed in the admin. These va
 | `MDBLIST_API_KEY` | MDbList |
 | `OVERSEERR_URL`, `OVERSEERR_API_KEY` | Overseerr |
 | `OPENSUBTITLES_API_KEY`, `OPENSUBTITLES_USERNAME`, `OPENSUBTITLES_PASSWORD` | OpenSubtitles |
-| `HOLYARRS_URL`, `HOLYARRS_API_KEY`, `REQUESTS_BACKEND=holyarrs`, `HOLYARRS_FORWARD_AUTH` | HolyArrs as the request backend, with per-person credit (optional, see [docs/silo-gateway.md](docs/silo-gateway.md)) |
+| `HOLYARRS_URL`, `HOLYARRS_API_KEY`, `REQUESTS_BACKEND=holyarrs` | HolyArrs as the request backend (optional, see [docs/silo-gateway.md](docs/silo-gateway.md)) |
 | `SILO_URL` | Silo as a second media server, reached by the apps at `/silo` (optional, see [docs/silo-gateway.md](docs/silo-gateway.md)) |
 | `AUTH_PROVIDER` | Which sign-in the apps use: `plex`, `silo` or `both` (default) |
 | `PUBLIC_URL` | Share links base URL |
