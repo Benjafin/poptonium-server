@@ -503,9 +503,10 @@ async def live_sessions(s: silo.SiloSession) -> list:
 
 
 async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -> list:
-    """Recently watched as Plex history Metadata (newest first). An admin sees the
-    plays finished on Silo by everyone; the profile's own history (imported plays
-    included) is merged in. ``accountID`` is the Silo profile id (see ``accounts``)."""
+    """Recently watched as Plex history Metadata (newest first): real plays only. An
+    admin sees the plays finished on Silo by everyone; the profile's own history
+    (imported plays included, manual watched marks left out) is merged in.
+    ``accountID`` is the Silo profile id (see ``accounts``)."""
     entries: list[tuple[str, str, str]] = []  # (watched_at, media_item_id, profile_id)
     try:
         data = await silo.get_json(s, "admin/playback-history", {"completed": "true", "limit": min(n, 200)})
@@ -516,13 +517,25 @@ async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -
     except HTTPException as e:
         if e.status_code not in (403, 404, 422):
             raise
-    own = await silo.get_json(s, "history", {"limit": min(n, 200), **IMG})
+    # The profile's own history, imported plays included. Silo pages it in short
+    # windows, so read on until there are enough. Like Plex's history, only real
+    # plays count: "mark as watched" entries (source "manual") are not views.
     _profile_names[s.profile_id] = s.profile_name
-    for card in own.get("items") or []:
-        w = card.get("watch") or {}
-        if w.get("completed", True):
+    params: dict = {"limit": 60}
+    kept = 0
+    for _ in range(HISTORY_PAGES):
+        own = await silo.get_json(s, "history", params)
+        for card in own.get("items") or []:
+            w = card.get("watch") or {}
+            if w.get("source") == "manual" or not w.get("completed", True):
+                continue
             entries.append((w.get("watched_at") or "", str(w.get("media_item_id") or card.get("content_id")),
                             s.profile_id))
+            kept += 1
+        cursor = (own.get("page") or {}).get("next_cursor")
+        if kept >= n or not cursor or not (own.get("page") or {}).get("has_more", True):
+            break
+        params = {"limit": 60, "cursor": cursor}
     entries.sort(key=lambda e: e[0], reverse=True)
     seen, out = set(), []
     for watched_at, rk, profile in entries:
@@ -544,6 +557,7 @@ async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -
 
 
 _profile_names: dict[str, str] = {}
+HISTORY_PAGES = 12
 
 
 async def accounts(s: silo.SiloSession) -> list:

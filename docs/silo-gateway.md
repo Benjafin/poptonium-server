@@ -110,8 +110,9 @@ after 5 idle minutes.
   - Plex collections: the Silo server collection with the same title (Silo imports them).
   - Who's watching: Silo's live sessions the profile may see (every account for an admin,
     the household for its manager).
-  - Recently watched: for an admin, plays finished on Silo by everyone, merged with the
-    profile's own history (which includes imported plays); otherwise the profile's own.
+  - Recently watched: real plays only, like Plex. For an admin, plays finished on Silo by
+    everyone, merged with the profile's own history (imported plays included); otherwise
+    the profile's own. "Mark as watched" entries are left out.
   - Silo's "added" dates are when Silo scanned the files, so "added in the last N days"
     matches everything right after an import.
 - Per-user settings (per-series subtitle prefs): a Silo account's primary profile shares the

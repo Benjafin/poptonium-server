@@ -292,3 +292,28 @@ async def test_sessions_fall_back_to_household_then_nothing():
     s = await silo.session_for(TOKEN)
     assert await gw.live_sessions(s) == []
     assert await gw.watch_history(s, 10, None) == []
+
+
+@respx.mock
+async def test_history_pages_on_and_leaves_out_manual_marks():
+    """Silo pages history in short windows; marks made with "mark as watched" are not
+    plays (Plex's history leaves them out too), so the shelf skips them and reads on."""
+    respx.get(f"{SILO}/admin/playback-history").mock(return_value=httpx.Response(403))
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(return_value=httpx.Response(200, json=MOVIE))
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-2").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-2", title="Old")))
+    route = respx.get(f"{SILO}/history").mock(side_effect=[
+        httpx.Response(200, json={"items": [
+            {"content_id": "movie-tmdb-9", "watch": {"media_item_id": "movie-tmdb-9", "source": "manual",
+                                                     "watched_at": "2026-12-28T12:48:00Z", "completed": True}}],
+            "page": {"next_cursor": "c2", "has_more": True}}),
+        httpx.Response(200, json={"items": [
+            {"content_id": "movie-tmdb-1", "watch": {"media_item_id": "movie-tmdb-1", "source": "import",
+                                                     "watched_at": "2026-12-25T19:27:00Z", "completed": True}},
+            {"content_id": "movie-tmdb-2", "watch": {"media_item_id": "movie-tmdb-2", "source": "playback",
+                                                     "watched_at": "2026-12-20T10:00:00Z", "completed": True}}],
+            "page": {"has_more": False}}),
+    ])
+    s = await silo.session_for(TOKEN)
+    out = await gw.watch_history(s, 10, None)
+    assert [m["ratingKey"] for m in out] == ["movie-tmdb-1", "movie-tmdb-2"]
+    assert route.calls[1].request.url.params["cursor"] == "c2"
