@@ -100,10 +100,23 @@ after 5 idle minutes.
 
 ## Backend features
 
-- `/sections/resolved` and `/cast/screen?server=silo` resolve sections through the gateway
-  as the caller's profile. Section library keys written for Plex map to the Silo library of
-  the same media type. Plex-only sections (sessions, history, Plex collections) come back
-  empty, as do tag filters by Plex id; genre filters match by name.
+- `/sections/resolved` and `/cast/screen?server=silo` resolve every section type through
+  the gateway as the caller's profile. Library keys written for Plex map to the Silo library
+  of the same media type.
+  - Filters: genre, director, actor and country tags go to Silo by name (Silo rule groups);
+    a genre also matches TMDB's combined TV genres (Science Fiction matches Sci-Fi &
+    Fantasy), and countries map to the ISO codes Silo stores. Silo matches any country,
+    not only the first. Shows "released in the last N days" use Silo's last air date.
+  - Plex collections: the Silo server collection with the same title (Silo imports them).
+  - Who's watching: Silo's live sessions the profile may see (every account for an admin,
+    the household for its manager).
+  - Recently watched: for an admin, plays finished on Silo by everyone, merged with the
+    profile's own history (which includes imported plays); otherwise the profile's own.
+  - Silo's "added" dates are when Silo scanned the files, so "added in the last N days"
+    matches everything right after an import.
+- Per-user settings (per-series subtitle prefs): a Silo account's primary profile shares the
+  store of the Plex person with the same email (else username, when exactly one matches),
+  so settings follow the person across both. Other profiles keep their own.
 - Share links work for Silo items; the page reads the item through the sharer's session.
 - Ratings, Discover and requests work unchanged.
 - Not on Silo (listed in `capabilities.silo.unsupported`): split audio, backend subtitle

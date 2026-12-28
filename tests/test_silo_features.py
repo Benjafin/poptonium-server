@@ -89,16 +89,20 @@ async def test_plex_get_as_dispatch():
                                   "&X-Plex-Container-Size=5")
     assert top["MediaContainer"]["size"] == 2
     assert cat.calls.last.request.url.params["sort"] == "-added_at"
-    assert cat.calls.last.request.url.params["limit"] == "5"
+    assert top["MediaContainer"]["totalSize"] == 2
     filtered = await gw.plex_get_as(s, "/library/sections/10/all?year>=2000&X-Plex-Container-Size=5",
                                     {"sort": "year:desc"})
     assert [m["year"] for m in filtered["MediaContainer"]["Metadata"]] == [2021]
-    assert (await gw.plex_get_as(s, "/library/sections/10/all?director=5"))["MediaContainer"]["size"] == 0
+    assert (await gw.plex_get_as(s, "/library/sections/10/all?director=Wes+Anderson"))["MediaContainer"]["size"] == 2
+    assert json.loads(cat.calls.last.request.url.params["groups"])[0]["rules"][0]["value"] == "Wes Anderson"
     assert (await gw.plex_get_as(s, "/library/sections/77/all"))["MediaContainer"]["size"] == 0
     assert (await gw.plex_get_as(s, "/library/metadata/movie-tmdb-1"))["MediaContainer"]["Metadata"][0]["title"] == "Dune"
     kids = await gw.plex_get_as(s, "/library/metadata/series-tvdb-9/children")
     assert kids["MediaContainer"]["Metadata"][0]["type"] == "season"
+    respx.get(f"{SILO}/admin/sessions").mock(return_value=httpx.Response(200, json={"items": []}))
     assert (await gw.plex_get_as(s, "/status/sessions"))["MediaContainer"]["size"] == 0
+    assert (await gw.plex_get_as(s, "/somewhere/else"))["MediaContainer"]["size"] == 0
+    assert (await gw.plex_get_as(s, "/accounts"))["MediaContainer"]["Account"] == []
     assert await gw.plex_get_as(s, "/library/metadata/missing") is None
 
 
@@ -106,8 +110,8 @@ async def test_plex_get_as_dispatch():
 async def test_section_top_edges():
     _libs()
     s = await silo.session_for(TOKEN)
-    assert await gw.section_top(s, "99", None, "-added_at", 5) == []
-    assert await gw.section_top(s, "10", "2", "-added_at", 5) == []
+    assert await gw.section_query(s, "99", None, [], "-added_at", 5) == []
+    assert await gw.section_query(s, "10", "2", [], "-added_at", 5) == []
 
 
 @respx.mock
@@ -190,3 +194,101 @@ async def test_share_silo_artwork_errors():
         await share._silo_artwork("/art/y")
     assert await share._item_metadata("x", "no-such-hash") is None
     assert await silo.session_by_hash("") is None
+
+
+# ---------- every section type resolves from Silo ----------
+
+def test_rule_groups_by_name():
+    g = gw.rule_groups({"genre": "Science Fiction|Horror", "director": "Wes Anderson",
+                        "country": "Netherlands|BE", "actor": "",
+                        "episode.originallyAvailableAt>": "=2025-12-01"})
+    assert g[0] == {"match": "any", "rules": [
+        {"field": "genre", "op": "is", "value": "Science Fiction"},
+        {"field": "genre", "op": "is", "value": "Sci-Fi & Fantasy"},
+        {"field": "genre", "op": "is", "value": "Horror"}]}
+    assert g[1]["rules"] == [{"field": "director", "op": "is", "value": "Wes Anderson"}]
+    assert [r["value"] for r in g[2]["rules"]] == ["NL", "BE"]
+    assert g[3] == {"match": "all", "rules": [{"field": "last_air_date", "op": "gt", "value": "2025-12-01"}]}
+
+
+def test_genre_post_filter_understands_combined_names():
+    assert section_resolve._genre_keys("Sci-Fi & Fantasy") == {"science fiction", "fantasy"}
+    assert section_resolve._genre_keys("Horror") == {"horror"}
+
+
+@respx.mock
+async def test_filter_sections_send_tag_names_to_silo():
+    _libs()
+    cat = respx.get(f"{SILO}/catalog").mock(return_value=httpx.Response(200, json={"items": [
+        dict(MOVIE, genres=["Science Fiction", "Drama"]), dict(SERIES, genres=["Sci-Fi & Fantasy"])]}))
+    await _add_section("{genre}", "filter", {"library_sections": ["10", "20"], "sort": "rating:desc", "limit": 5,
+                                             "genres": [{"id": "113", "title": "Science Fiction"}]})
+    await _add_section("Bale", "filter", {"library_sections": ["10"], "limit": 5,
+                                          "actors": [{"id": "1", "title": "Christian Bale"}],
+                                          "countries": [{"id": "6425", "title": "Netherlands"}]})
+    async with client_for(sections.router) as ac:
+        r = await ac.get("/sections/resolved", headers=auth())
+    by_title = {s["title"]: s for s in r.json()["sections"]}
+    assert {i["rating_key"] for i in by_title["Science Fiction"]["items"]} == {"movie-tmdb-1", "series-tvdb-9"}
+    sent = [json.loads(c.request.url.params["groups"]) for c in cat.calls]
+    assert sent[0][0]["rules"][0] == {"field": "genre", "op": "is", "value": "Science Fiction"}
+    assert cat.calls[0].request.url.params["sort"] == "-rating_tmdb"
+    bale = next(g for g in sent if any(r["field"] == "actor" for grp in g for r in grp["rules"]))
+    assert {"field": "country", "op": "is", "value": "NL"} in [r for grp in bale for r in grp["rules"]]
+    assert len(by_title["Bale"]["items"]) == 2  # no Plex-style primary-country post-filter
+
+
+@respx.mock
+async def test_collection_section_matches_silo_collection_by_title():
+    respx.get(f"{SILO}/collections/server").mock(return_value=httpx.Response(200, json={"libraries": [
+        {"library_id": "1", "collections": [{"id": "77", "title": "Ben’s Recommendations"}]}]}))
+    items = respx.get(f"{SILO}/catalog", params={"source": "library_collection"}).mock(
+        return_value=httpx.Response(200, json={"items": [MOVIE, SERIES]}))
+    await _add_section("Recommendations", "plex_collection",
+                       {"collection_keys": [{"key": "71", "title": "Ben's Recommendations"}], "limit": 10})
+    await _add_section("Missing", "plex_collection", {"collection_keys": [{"key": "9", "title": "Nope"}]})
+    async with client_for(sections.router) as ac:
+        r = await ac.get("/sections/resolved", headers=auth())
+    by_title = {s["title"]: s for s in r.json()["sections"]}
+    assert len(by_title["Recommendations"]["items"]) == 2 and by_title["Missing"]["items"] == []
+    assert items.calls[0].request.url.params["collection_id"] == "77"
+
+
+@respx.mock
+async def test_sessions_and_history_sections_from_silo():
+    respx.get(f"{SILO}/admin/sessions").mock(return_value=httpx.Response(200, json={"items": [
+        {"media_item_id": "episode-tvdb-9-1-2", "profile_name": "Kid", "client_label": "iPhone",
+         "is_paused": True, "position_seconds": 61, "file_duration": 2640}]}))
+    respx.get(f"{SILO}/catalog/items/episode-tvdb-9-1-2").mock(return_value=httpx.Response(200, json=EPISODE))
+    respx.get(f"{SILO}/catalog/series/series-tvdb-9/seasons").mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(f"{SILO}/catalog/items/series-tvdb-9").mock(return_value=httpx.Response(200, json=SERIES))
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(return_value=httpx.Response(200, json=MOVIE))
+    respx.get(f"{SILO}/admin/playback-history").mock(return_value=httpx.Response(200, json={"items": [
+        {"media_item_id": "movie-tmdb-1", "profile_id": "p2", "profile_name": "Kid",
+         "ended_at": "2026-12-27T10:00:00Z", "completed": True}]}))
+    respx.get(f"{SILO}/history").mock(return_value=httpx.Response(200, json={"items": [
+        {"content_id": "series-tvdb-9", "watch": {"media_item_id": "episode-tvdb-9-1-2",
+                                                  "watched_at": "2026-12-28T10:00:00Z", "completed": True}},
+        {"content_id": "movie-tmdb-1", "watch": {"media_item_id": "movie-tmdb-1", "completed": False}}]}))
+    await _add_section("Who's watching", "sessions", {})
+    await _add_section("Recently watched", "history", {"limit": 10})
+    async with client_for(sections.router) as ac:
+        r = await ac.get("/sections/resolved", headers=auth())
+    by_title = {s["title"]: s for s in r.json()["sections"]}
+    live = by_title["Who's watching"]["items"][0]
+    assert live["user_title"] == "Kid" and live["player"] == "iPhone" and live["player_state"] == "paused"
+    assert live["view_offset"] == 61000 and live["title"] == "Show" and live["episode_label"] == "S1·E2 · Two"
+    hist = by_title["Recently watched"]["items"]
+    assert [h["rating_key"] for h in hist] == ["series-tvdb-9", "movie-tmdb-1"]  # newest first, episodes as shows
+    assert hist[0]["user_title"] == "Ann" and hist[1]["user_title"] == "Kid"
+
+
+@respx.mock
+async def test_sessions_fall_back_to_household_then_nothing():
+    respx.get(f"{SILO}/admin/sessions").mock(return_value=httpx.Response(403))
+    respx.get(f"{SILO}/profiles/household/sessions").mock(return_value=httpx.Response(403))
+    respx.get(f"{SILO}/admin/playback-history").mock(return_value=httpx.Response(403))
+    respx.get(f"{SILO}/history").mock(return_value=httpx.Response(200, json={"items": []}))
+    s = await silo.session_for(TOKEN)
+    assert await gw.live_sessions(s) == []
+    assert await gw.watch_history(s, 10, None) == []

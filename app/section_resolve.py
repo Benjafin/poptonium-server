@@ -12,7 +12,7 @@ import random
 import re
 import time
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -104,15 +104,39 @@ def _collection_keys(cfg: dict) -> list[str]:
     return out
 
 
+# Combined genre names (TMDB TV) count as each of their parts.
+_GENRE_PARTS = {"sci-fi & fantasy": {"science fiction", "fantasy"}, "sci-fi": {"science fiction"},
+                "action & adventure": {"action", "adventure"}, "war & politics": {"war", "politics"},
+                "kids": {"children"}}
+
+
+def _genre_keys(name: str) -> set:
+    n = (name or "").strip().lower()
+    return _GENRE_PARTS.get(n, {n})
+
+
+def _collection_titles(cfg: dict) -> list[str]:
+    out = []
+    for k in cfg.get("collection_keys") or []:
+        if isinstance(k, dict) and k.get("title"):
+            out.append(str(k["title"]))
+    return list(dict.fromkeys(out))
+
+
 async def _resolve_collection(cfg: dict) -> list[dict]:
     keys = _collection_keys(cfg)
+    if silo.CALLER.get() is not None:
+        # Silo collection ids differ from Plex's: match the collection by title.
+        keys = [f"../collections/by-title/{quote(t, safe='')}" for t in _collection_titles(cfg)]
     if not keys:
         return []
     # Each collection's children are keyed by ratingKey alone (library-agnostic),
     # so collections from different libraries combine into one section.
     metas: list[dict] = []
     for key in keys:
-        data = await plex_get(f"/library/metadata/{key}/children", {"includeGuids": 1}, cache_ttl=SECTION_CACHE_TTL)
+        path = (f"/library/collections/by-title/{key.rsplit('/', 1)[-1]}/children" if key.startswith("../")
+                else f"/library/metadata/{key}/children")
+        data = await plex_get(path, {"includeGuids": 1}, cache_ttl=SECTION_CACHE_TTL)
         if data:
             metas.extend(data.get("MediaContainer", {}).get("Metadata", []))
     seen: set = set()
@@ -386,8 +410,16 @@ async def _resolve_filter(cfg: dict, picks: Optional[dict] = None) -> list[dict]
 
     # Equality tag filters: `field=id,id` (OR within a field, AND across fields).
     # Each dimension uses the tags picked for this resolve (pool or random subset).
+    # For a Silo caller the gateway matches tags by name (Plex tag ids mean nothing there).
+    silo_caller = silo.CALLER.get() is not None
     for field, key in (("genre", "genres"), ("director", "directors"),
                        ("actor", "actors"), ("country", "countries")):
+        if silo_caller:
+            from .silo_gateway import TAG_SEP
+            chosen = [o["title"] for o in picks.get(key, []) if o.get("title")]
+            if chosen:
+                norm[field] = TAG_SEP.join(chosen)
+            continue
         chosen = [o["id"] for o in picks.get(key, []) if o.get("id")]
         if chosen:
             norm[field] = ",".join(chosen)
@@ -398,6 +430,8 @@ async def _resolve_filter(cfg: dict, picks: Optional[dict] = None) -> list[dict]
     # filter as PRIMARY origin: keep only items whose first-listed country is one
     # of the picked ones (post-filtered below against the listing's Country[0]).
     country_titles = {(o.get("title") or "").lower() for o in picks.get("countries", []) if o.get("title")}
+    if silo_caller:
+        country_titles = set()  # Silo listings carry no country order; Silo matches any country
 
     # Plex `genre=` matches ANY of a title's genres, so a film whose 6th, least-defining
     # genre happens to be "Comedy" lands in a "Comedy" shelf. Plex lists genres in
@@ -522,9 +556,10 @@ async def _resolve_filter(cfg: dict, picks: Optional[dict] = None) -> list[dict]
     # Primary-genre filter: keep items where a picked genre is among the title's
     # first `genre_primary` genres (Plex lists them in relevance order).
     if genre_primary_filter:
+        wanted = set().union(*(_genre_keys(t) for t in genre_titles))
         deduped = [m for m in deduped
-                   if genre_titles & {(g.get("tag") or "").lower()
-                                      for g in (m.get("Genre") or [])[:genre_primary]}]
+                   if wanted & set().union(*(_genre_keys(g.get("tag") or "")
+                                             for g in (m.get("Genre") or [])[:genre_primary]))]
     # Plex sorts within each library; re-sort the merged set so order is global.
     # (episode_aware already ordered deduped by its effective date above.)
     if multi and not randomize and not rank_by_rating and not episode_aware:

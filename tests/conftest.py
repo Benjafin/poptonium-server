@@ -45,6 +45,8 @@ def _reset_caches():
     client_auth._account_cache.clear()
     client_auth._identity_cache.clear()
     client_auth._shared_map_cache.update(expiry=0.0, by_digest={})
+    client_auth._plex_people_cache.update(expiry=0.0, people=[])
+    client_auth._link_cache.clear()
     overseerr._user_cache.update(expiry=0.0, by_plex_id={}, by_email={})
     silo._session_cache.clear()
     silo._server_cache.update(expiry=0.0, info=None)
@@ -57,6 +59,7 @@ def _reset_caches():
     con.close()
     from app import silo_map, silo_playback
     silo_map.art_seen.clear()
+    silo_gateway._profile_names.clear()
     silo_playback._sub_cache.clear()
     silo_playback._sub_jobs.clear()
     yield

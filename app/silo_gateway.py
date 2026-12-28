@@ -9,6 +9,7 @@ collection edits) answer 501 so the apps can tell "not here" from a failure.
 """
 
 import asyncio
+import json
 import random
 import re
 import time
@@ -374,12 +375,66 @@ _SILO_SORT = {"addedAt:desc": "-added_at", "addedAt": "added_at", "addedAt:asc":
               "titleSort": "title", "titleSort:asc": "title", "titleSort:desc": "-title",
               "year:desc": "-year", "year": "year", "year:asc": "year",
               "originallyAvailableAt:desc": "-release_date", "originallyAvailableAt": "release_date",
-              "audienceRating:desc": "-rating", "rating:desc": "-rating"}
+              # Silo has no single "rating" sort; TMDB's is the one every title carries.
+              "audienceRating:desc": "-rating_tmdb", "rating:desc": "-rating_tmdb",
+              "rating": "-rating_tmdb"}
+
+# Section filters from section_resolve name tags by title, joined with TAG_SEP.
+TAG_SEP = "|"
+# Silo's TV genres are TMDB's combined ones; a picked genre also matches those.
+_GENRE_ALIASES = {"science fiction": ["Sci-Fi & Fantasy"], "fantasy": ["Sci-Fi & Fantasy"],
+                  "action": ["Action & Adventure"], "adventure": ["Action & Adventure"],
+                  "war": ["War & Politics"], "politics": ["War & Politics"],
+                  "children": ["Kids"], "kids": ["Children"]}
+# Plex country names -> the ISO codes Silo stores.
+COUNTRY_CODES = {
+    "netherlands": "NL", "belgium": "BE", "germany": "DE", "france": "FR", "united kingdom": "GB",
+    "uk": "GB", "united states": "US", "united states of america": "US", "usa": "US", "canada": "CA",
+    "ireland": "IE", "italy": "IT", "spain": "ES", "portugal": "PT", "denmark": "DK", "sweden": "SE",
+    "norway": "NO", "finland": "FI", "iceland": "IS", "poland": "PL", "austria": "AT",
+    "switzerland": "CH", "czech republic": "CZ", "czechia": "CZ", "hungary": "HU", "greece": "GR",
+    "turkey": "TR", "russia": "RU", "ukraine": "UA", "japan": "JP", "south korea": "KR",
+    "korea": "KR", "china": "CN", "hong kong": "HK", "taiwan": "TW", "india": "IN",
+    "australia": "AU", "new zealand": "NZ", "mexico": "MX", "brazil": "BR", "argentina": "AR",
+    "chile": "CL", "colombia": "CO", "south africa": "ZA", "israel": "IL", "iran": "IR",
+    "egypt": "EG", "thailand": "TH", "indonesia": "ID", "philippines": "PH", "luxembourg": "LU",
+    "romania": "RO", "bulgaria": "BG", "croatia": "HR", "serbia": "RS", "slovenia": "SI",
+    "slovakia": "SK", "estonia": "EE", "latvia": "LV", "lithuania": "LT",
+}
 
 
-async def section_top(s: silo.SiloSession, library_id: str, plex_type: Optional[str],
-                      silo_sort: str, n: int) -> list:
-    """The first `n` items of a library in Silo's sort order, as Plex Metadata."""
+def rule_groups(keys: dict) -> list:
+    """Silo catalog rule groups for section filters: OR within a dimension, AND
+    across dimensions (genre, director, actor, country), by name."""
+    groups = []
+    for field in ("genre", "director", "actor", "country"):
+        raw = keys.get(field)
+        if not raw:
+            continue
+        values: list[str] = []
+        for name in (v.strip() for v in raw.split(TAG_SEP)):
+            if not name:
+                continue
+            if field == "country":
+                name = COUNTRY_CODES.get(name.lower(), name if len(name) == 2 else name)
+            values.append(name)
+            if field == "genre":
+                values.extend(_GENRE_ALIASES.get(name.lower(), []))
+        uniq = list(dict.fromkeys(values))
+        if uniq:
+            groups.append({"match": "any", "rules": [{"field": field, "op": "is", "value": v} for v in uniq]})
+    # A show "released in the last N days" means a recent episode aired (Plex clause
+    # episode.originallyAvailableAt>=date): Silo's last_air_date says the same.
+    since = keys.get("episode.originallyAvailableAt>") or keys.get("episode.originallyAvailableAt>=")
+    if since:
+        day = since.lstrip("=")
+        groups.append({"match": "all", "rules": [{"field": "last_air_date", "op": "gt", "value": day}]})
+    return groups
+
+
+async def section_query(s: silo.SiloSession, library_id: str, plex_type: Optional[str],
+                        groups: list, silo_sort: Optional[str], n: int) -> list:
+    """Up to `n` items of a library matching rule `groups`, in Silo's sort order."""
     libs = {str(lib["id"]): lib for lib in await libraries(s)}
     lib = libs.get(library_id)
     if lib is None:
@@ -388,15 +443,112 @@ async def section_top(s: silo.SiloSession, library_id: str, plex_type: Optional[
         "movie" if lib["type"] == "movies" else "series")
     if (stype == "movie") != (lib["type"] == "movies"):
         return []
-    key = (s.identity, library_id, plex_type, silo_sort, n)
+    key = (s.identity, library_id, plex_type, json.dumps(groups, sort_keys=True), silo_sort, n)
     hit = _list_cache.get(key)
     if hit and hit[0] > time.time():
         return hit[1]
-    data = await silo.get_json(s, "catalog", {**IMG, "library_id": library_id, "type": stype,
-                                              "sort": silo_sort, "limit": min(n, _PAGE), "skip_total": "true"})
-    metas = [sm.metadata(i, library_id=library_id) for i in data.get("items") or []]
+    params = {"library_id": library_id, "type": stype, "skip_total": "true"}
+    if groups:
+        params["groups"] = json.dumps(groups)
+    if silo_sort:
+        params["sort"] = silo_sort
+    items = await _paged(s, "catalog", params, cap=n)
+    metas = [sm.metadata(i, library_id=library_id) for i in items]
     _list_cache[key] = (time.time() + _LIST_TTL, metas)
     return metas
+
+
+def _title_key(t: str) -> str:
+    return re.sub(r"\s+", " ", (t or "").replace("\u2019", "'").replace("\u2018", "'")).strip().lower()
+
+
+async def collection_by_title(s: silo.SiloSession, title: str) -> list:
+    """Items of the Silo server collection named like a Plex collection (Silo can
+    import Plex collections; ids differ, titles match)."""
+    data = await silo.get_json(s, "collections/server")
+    want = _title_key(title)
+    for lib in data.get("libraries") or []:
+        for c in lib.get("collections") or []:
+            if _title_key(c.get("title")) == want:
+                items = await _paged(s, "catalog", {"source": "library_collection", "collection_id": c["id"]})
+                return [sm.metadata(i) for i in items]
+    return []
+
+
+async def live_sessions(s: silo.SiloSession) -> list:
+    """Silo's live playback sessions the profile may see (every account for an admin,
+    the household for its manager) as Plex /status/sessions Metadata."""
+    rows: list = []
+    for path in ("admin/sessions", "profiles/household/sessions"):
+        try:
+            rows = (await silo.get_json(s, path, {"limit": 50} if path.startswith("admin") else None)).get("items") or []
+            break
+        except HTTPException as e:
+            if e.status_code not in (403, 404, 422):
+                raise
+    out = []
+    for r in rows:
+        try:
+            m = await item_metadata(s, str(r.get("media_item_id")))
+        except HTTPException:
+            continue
+        m["viewOffset"] = int(float(r.get("position_seconds") or 0) * 1000)
+        if r.get("file_duration"):
+            m["duration"] = int(float(r["file_duration"]) * 1000)
+        m["User"] = {"title": r.get("profile_name") or r.get("username")}
+        m["Player"] = {"title": r.get("client_label") or r.get("client_name") or r.get("device_platform"),
+                       "state": "paused" if r.get("is_paused") else "playing"}
+        out.append(m)
+    return out
+
+
+async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -> list:
+    """Recently watched as Plex history Metadata (newest first). An admin sees the
+    plays finished on Silo by everyone; the profile's own history (imported plays
+    included) is merged in. ``accountID`` is the Silo profile id (see ``accounts``)."""
+    entries: list[tuple[str, str, str]] = []  # (watched_at, media_item_id, profile_id)
+    try:
+        data = await silo.get_json(s, "admin/playback-history", {"completed": "true", "limit": min(n, 200)})
+        entries += [(r.get("ended_at") or "", str(r.get("media_item_id")), str(r.get("profile_id")))
+                    for r in data.get("items") or []]
+        _profile_names.update({str(r.get("profile_id")): r.get("profile_name") or r.get("username")
+                               for r in data.get("items") or []})
+    except HTTPException as e:
+        if e.status_code not in (403, 404, 422):
+            raise
+    own = await silo.get_json(s, "history", {"limit": min(n, 200), **IMG})
+    _profile_names[s.profile_id] = s.profile_name
+    for card in own.get("items") or []:
+        w = card.get("watch") or {}
+        if w.get("completed", True):
+            entries.append((w.get("watched_at") or "", str(w.get("media_item_id") or card.get("content_id")),
+                            s.profile_id))
+    entries.sort(key=lambda e: e[0], reverse=True)
+    seen, out = set(), []
+    for watched_at, rk, profile in entries:
+        if (rk, profile) in seen:
+            continue
+        seen.add((rk, profile))
+        try:
+            m = await item_metadata(s, rk)
+        except HTTPException:
+            continue
+        if plex_type == "1" and m.get("type") != "movie" or plex_type == "4" and m.get("type") != "episode":
+            continue
+        m["accountID"] = profile
+        m["viewedAt"] = sm.epoch(watched_at)
+        out.append(m)
+        if len(out) >= n:
+            break
+    return out
+
+
+_profile_names: dict[str, str] = {}
+
+
+async def accounts(s: silo.SiloSession) -> list:
+    """Silo profiles seen in history, as Plex /accounts entries."""
+    return [{"id": pid, "name": name} for pid, name in _profile_names.items() if name]
 
 
 @router.get("/library/sections/{key}/all")
@@ -455,22 +607,37 @@ async def plex_get_as(s: silo.SiloSession, path: str, params: Optional[dict] = N
         m = re.fullmatch(r"/library/sections/([^/]+)/all", p)
         if m:
             keys = dict(query)
-            if any(keys.get(k) for k in ("director", "actor", "country")):
-                return _EMPTY  # Plex tag ids mean nothing on Silo
             lib = await map_library(s, m.group(1))
             if lib is None:
                 return _EMPTY
             start = int(keys.get("X-Plex-Container-Start") or 0)
             size = keys.get("X-Plex-Container-Size")
-            filters = [k for k, _ in query if k not in _ALL_SKIP and not k.startswith("X-Plex")]
+            filters = [k for k, _ in query if k not in _ALL_SKIP and k != "country"
+                       and not k.startswith(("X-Plex", "episode."))]
             silo_sort = _SILO_SORT.get(keys.get("sort") or "")
-            if size and not filters and silo_sort:
-                # Only the top of a sorted listing is wanted: let Silo sort and cut.
-                metas = await section_top(s, lib, keys.get("type"), silo_sort, start + int(size))
-                return sm.container(metas[start:], totalSize=len(metas))
+            groups = rule_groups(keys)
+            if groups or (size and not filters and silo_sort):
+                # Let Silo filter by tag and sort, and cut to what is wanted.
+                want = start + int(size) if size and not filters else 2000
+                metas = await section_query(s, lib, keys.get("type"), groups, silo_sort, want)
+                if filters:
+                    metas = _filtered(metas, query)
+                window = metas[start:start + int(size)] if size else metas[start:]
+                return sm.container(window, totalSize=len(metas))
             metas = _filtered(await section_items(s, lib, keys.get("type")), query)
             window = metas[start:start + int(size)] if size else metas[start:]
             return sm.container(window, totalSize=len(metas))
+        m = re.fullmatch(r"/library/collections/by-title/([^/]+)/children", p)
+        if m:
+            return sm.container(await collection_by_title(s, unquote(m.group(1))))
+        if p == "/status/sessions":
+            return sm.container(await live_sessions(s))
+        if p == "/status/sessions/history/all":
+            keys = dict(query)
+            return sm.container(await watch_history(s, int(keys.get("X-Plex-Container-Size") or 80),
+                                                    keys.get("type")))
+        if p == "/accounts":
+            return {"MediaContainer": {"Account": await accounts(s)}}
         m = re.fullmatch(r"/library/metadata/([^/]+)/children", p)
         if m:
             metas, extra = await children_data(s, unquote(m.group(1)))
