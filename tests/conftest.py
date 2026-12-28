@@ -59,8 +59,9 @@ def _reset_caches():
         con.execute("DELETE FROM meta WHERE key = 'silo_shared_history'")
     con.commit()
     con.close()
-    from app import silo_history, silo_map, silo_playback
+    from app import silo_history, silo_map, silo_people, silo_playback
     silo_map.art_seen.clear()
+    silo_people._secret.clear()
     silo_history._plex_guids.clear()
     silo_history._series_of.clear()
     silo_playback._sub_cache.clear()

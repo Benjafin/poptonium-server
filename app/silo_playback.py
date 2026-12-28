@@ -34,7 +34,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from . import silo
+from . import silo, silo_people
 from . import silo_gateway as gw
 from . import silo_map as sm
 from .config import log
@@ -584,7 +584,7 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
 async def decision(request: Request):
     s = await silo.require_session(request)
     play = await _start(request, s)
-    return JSONResponse(play.plex_decision)
+    return JSONResponse(await silo_people.for_request(play.plex_decision, s, request))
 
 
 def _prefix(request: Request) -> str:
@@ -1123,7 +1123,7 @@ async def create_play_queue(request: Request):
     gw.remember_files(items)
     qid = await _save_queue(s.identity, uri, items)
     await gw.save_folds()
-    return _queue_container(qid, {"uri": uri, "items": items})
+    return await silo_people.for_request(_queue_container(qid, {"uri": uri, "items": items}), s, request)
 
 
 @router.get("/playQueues/{queue_id}")
@@ -1136,4 +1136,4 @@ async def get_play_queue(queue_id: str, request: Request):
     qd = await _queue(qid)
     if not qd or qd["identity"] != s.identity:
         raise HTTPException(404, "No such play queue")
-    return _queue_container(qid, qd)
+    return await silo_people.for_request(_queue_container(qid, qd), s, request)

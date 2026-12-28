@@ -58,6 +58,28 @@ Silo tokens pass every gated backend endpoint; per-user stores key them as
   into 31 bits and kept in a lookup table.
 - `playQueueID`, `playQueueItemID` and search tag ids are small integers.
 
+## People photos
+
+The apps load cast and crew photos with a plain GET on the `thumb` they get, as they do with
+Plex's public ones: no server prefix, no token. So `Role`, `Director`, `Writer` and the people
+in search carry a full address:
+
+`{address the caller used}/silo/people/{person}/{revision}/{viewer}.{signature}`
+
+- The address follows the request: `X-Forwarded-Host` and `X-Forwarded-Proto` from the proxy
+  when present, otherwise the host and port called, plus `/poptonium` when that was used.
+- The signature uses a secret kept in the database. An address opens that one person's photo
+  and nothing else, and contains no token. Anyone who has the address can open the photo.
+- When Silo's own signed link has run out or is refused, the gateway reads the person again
+  with a session of the same Silo profile. The address stops working (404) once that profile
+  is signed out everywhere.
+- A person without a photo has no `thumb`. Photos are Silo's 500 px size; Silo offers no
+  other width when a person is read on their own.
+- Silo lists no directors or writers for some shows (only producers and creators); those
+  fields are then absent.
+- Share pages use the same photos under `/s/people/...`, so a proxy that only opens `/s/` to
+  the public shows them.
+
 ## Playback
 
 `/video/:/transcode/universal/decision` starts a Silo playback session (protocol v3) and

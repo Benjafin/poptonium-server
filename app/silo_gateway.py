@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
-from . import auth_provider, silo
+from . import auth_provider, silo, silo_people
 from . import silo_map as sm
 from .config import log
 from .db import get_db
@@ -738,7 +738,7 @@ async def metadata(rating_key: str, request: Request):
     data = sm.container([m])
     await _enrich_media_container(data)
     await save_folds()
-    return json_out(data)
+    return json_out(await silo_people.for_request(data, s, request))
 
 
 async def children_data(s: silo.SiloSession, rk: str) -> tuple[list, dict]:
@@ -808,15 +808,16 @@ async def hubs_search(request: Request):
         if group:
             hubs.append({"type": t, "hubIdentifier": t, "title": title, "size": len(group),
                          "Metadata": group})
-    actors = [{"id": sm._small_id(p.get("id")), "tag": p.get("name"), "thumb": p.get("photo_url"),
-               "key": f"/library/sections/0/all?actor={p.get('id')}", "type": "tag", "tagType": 6}
+    actors = [sm.with_photo({"id": sm._small_id(p.get("id")), "tag": p.get("name"),
+                             "key": f"/library/sections/0/all?actor={p.get('id')}", "type": "tag", "tagType": 6},
+                            p, p.get("id"))
               for p in people.get("items") or []]
     if actors:
         hubs.append({"type": "actor", "hubIdentifier": "actor", "title": "Actors",
                      "size": len(actors), "Directory": actors})
     data = {"MediaContainer": {"size": len(hubs), "Hub": hubs}}
     await _enrich_media_container(data)
-    return json_out(data)
+    return json_out(await silo_people.for_request(data, s, request))
 
 
 @router.get("/status/sessions")
@@ -1009,6 +1010,9 @@ async def photo_transcode(request: Request):
     m = _ART_PATH.match(url)
     if m and m.group(2) in _ART_SLOT:
         return await _serve_art(request, m.group(1), m.group(2))
+    m = silo_people.PHOTO_URL.match(url)
+    if m:
+        return await silo_people.photo(*m.groups())
     if url.startswith("/art/"):
         rest = url[len("/art/"):]
         return await _proxy_image(silo.api_url(f"artwork/{rest}"))

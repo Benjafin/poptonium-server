@@ -109,6 +109,21 @@ def art_ref(url: Optional[str], rating_key, field: str) -> Optional[str]:
     if not rating_key or not (url.startswith(ART_PREFIX)):
         return art_path(url)
     rk = str(rating_key)
+    return f"/library/metadata/{quote(rk, safe='')}/{field}/{_remember(url, rk, field)}"
+
+
+def person_ref(url: Optional[str], person_id) -> Optional[str]:
+    """A stable path for a person's photo, or None without one. ``silo_people`` turns
+    it into a full address in every answer. Photos on public hosts stay as they are."""
+    if not url or url.startswith("https://"):
+        return url or None
+    if not person_id or not url.startswith(ART_PREFIX):
+        return None
+    return f"/people/{quote(str(person_id), safe='')}/{_remember(url, f'person:{person_id}', 'photo_url')}"
+
+
+def _remember(url: str, rk: str, field: str) -> str:
+    """Keep a signed artwork URL for its slot; returns the image's revision."""
     m = _W_RE.search(url)
     rev = m.group(3)[:12] if m else "0"
     try:
@@ -118,7 +133,7 @@ def art_ref(url: Optional[str], rating_key, field: str) -> Optional[str]:
     if len(art_seen) > 50000:
         art_seen.clear()
     art_seen.setdefault((rk, field), {})[art_width(url)] = (url, exp or time.time() + 3600)
-    return f"/library/metadata/{quote(rk, safe='')}/{field}/{rev}"
+    return rev
 
 
 def epoch(ts: Optional[str]) -> Optional[int]:
@@ -445,12 +460,12 @@ def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = No
 
     if detail:
         crew = item.get("crew") or []
-        m["Director"] = [{"tag": c["name"]} for c in crew if c.get("job") == "Director"]
-        m["Writer"] = [{"tag": c["name"]} for c in crew
+        m["Director"] = [_crew(c) for c in crew if c.get("job") == "Director"]
+        m["Writer"] = [_crew(c) for c in crew
                        if c.get("job") in ("Writer", "Screenplay", "Story", "Novel")][:5]
-        m["Role"] = [{"tag": c.get("name"), "role": c.get("character"), "thumb": c.get("photo_url"),
-                      "id": _small_id(c.get("person_id")),
-                      "filter": f"actor={c.get('person_id')}"}
+        m["Role"] = [with_photo({"tag": c.get("name"), "role": c.get("character"),
+                                 "id": _small_id(c.get("person_id")),
+                                 "filter": f"actor={c.get('person_id')}"}, c, c.get("person_id"))
                      for c in (item.get("cast") or [])]
         m["Country"] = [{"tag": c} for c in (item.get("countries") or [])]
         if item.get("original_title") and item.get("original_title") != item.get("title"):
@@ -478,6 +493,16 @@ def _media_from_file(f: dict) -> dict:
                   "container": container, "size": f.get("file_size")}],
     }
     return {k: v for k, v in m.items() if v is not None}
+
+
+def with_photo(tag: dict, person: dict, person_id) -> dict:
+    """``tag`` with the person's photo, or without a thumb when Silo has none."""
+    thumb = person_ref(person.get("photo_url"), person_id)
+    return dict(tag, thumb=thumb) if thumb else tag
+
+
+def _crew(c: dict) -> dict:
+    return with_photo({"tag": c["name"]}, c, c.get("person_id"))
 
 
 def _small_id(v) -> int:

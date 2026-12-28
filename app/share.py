@@ -329,6 +329,14 @@ async def _silo_artwork(path: str, session_hash: Optional[str] = None) -> Respon
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
+@router.get("/s/people/{person}/{rev}/{ref}")
+async def share_person(person: str, rev: str, ref: str):
+    """A cast photo on a Silo item's share page, next to the page itself: a proxy that
+    opens only /s/ to the public then shows it too."""
+    from . import silo_people
+    return await silo_people.serve(person, rev, ref)
+
+
 @router.get("/s/{slug}", response_class=HTMLResponse)
 async def share_page(slug: str):
     try:
@@ -340,10 +348,15 @@ async def share_page(slug: str):
     silo_hash = m.get("_silo_session")
     if m.get("type") == "episode" and not m.get("Role") and m.get("grandparentRatingKey"):
         show = await _item_metadata(str(m["grandparentRatingKey"]), silo_hash)
+    cast = (show or m).get("Role") or []
+    session = await silo.session_by_hash(silo_hash) if silo_hash else None
+    if session:
+        from . import silo_people
+        cast = (await silo_people.with_photos({"Role": cast}, session, f"{public_base()}/s/people"))["Role"]
     return HTMLResponse(
         render_share_page(m, rating_key, f"{public_base()}/s/{slug}",
                           machine_id=None if silo_hash else await plex_machine_id(),
-                          cast=(show or m).get("Role") or []),
+                          cast=cast),
         headers={"Cache-Control": "public, max-age=300"},
     )
 
