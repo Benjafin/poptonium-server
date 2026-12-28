@@ -363,3 +363,68 @@ async def test_gateway_session_survives_a_restart():
     assert json.loads(ref.calls.last.request.content) == {"refresh_token": "rt-new"}
     row = await silo._load(silo._digest(token))
     assert row.refresh_token == "rt-after"
+
+
+# ---------- Silo accounts share the Plex person's per-user stores ----------
+
+PLEX_USERS = ('<MediaContainer><User id="11" title="Annelies" username="Kamperfoelie" email="ann@example.com" '
+              'thumb="https://plex.tv/users/aaaa1111/avatar?c=1"/>'
+              '<User id="12" title="Bram" username="bram" email="" thumb="https://plex.tv/users/bbbb2222/avatar"/>'
+              '<User id="13" title="Twin" username="twin" email="dup@example.com" thumb=""/>'
+              '<User id="14" title="Twin2" username="twin2" email="dup@example.com" thumb=""/></MediaContainer>')
+
+
+def _plex_people_routes():
+    respx.get("https://plex.tv/api/v2/user").mock(return_value=httpx.Response(200, json={
+        "id": 1, "uuid": "owner-uuid", "email": "owner@example.com", "username": "Owner", "title": "Owner"}))
+    respx.get("https://plex.tv/api/users").mock(return_value=httpx.Response(200, text=PLEX_USERS))
+
+
+def _profiles_route(primary=True):
+    return respx.get(f"{SILO}/profiles").mock(return_value=httpx.Response(200, json={"items": [
+        {"id": PROFILE, "is_primary": primary}]}))
+
+
+@respx.mock
+async def test_silo_account_links_to_plex_person_by_email_then_username():
+    _plex_people_routes()
+    _profiles_route()
+    by_email = await make_session()  # ann@example.com
+    assert await client_auth.linked_plex_account(by_email) == "aaaa1111"
+    by_name = await make_session(token="psg_b", user_id="8", email="other@x.com", username="bram")
+    assert await client_auth.linked_plex_account(by_name) == "bbbb2222"
+    nobody = await make_session(token="psg_c", user_id="9", email="no@x.com", username="ghost")
+    assert await client_auth.linked_plex_account(nobody) is None
+    twin = await make_session(token="psg_d", user_id="10", email="dup@example.com", username="zzz")
+    assert await client_auth.linked_plex_account(twin) is None  # two matches: link nobody
+
+
+@respx.mock
+async def test_linked_silo_and_plex_share_subtitle_prefs():
+    respx.get("https://plex.tv/api/v2/user", headers={"X-Plex-Token": "ann-plex"}).mock(
+        return_value=httpx.Response(200, json={"uuid": "aaaa1111", "id": 11}))
+    _plex_people_routes()
+    _profiles_route()
+    respx.get("http://plex.test/library/sections").mock(return_value=httpx.Response(200, json={}))
+    await make_session()
+    async with client_for(subtitle_prefs.router) as ac:
+        await ac.put("/subtitle-prefs", json={"series_key": "rk-1", "language": "nl"}, headers=auth("ann-plex"))
+        silo_side = await ac.get("/subtitle-prefs", headers=auth())
+    assert silo_side.json() == {"prefs": {"rk-1": "nl"}}
+
+
+@respx.mock
+async def test_other_household_profiles_keep_their_own_store():
+    _plex_people_routes()
+    _profiles_route(primary=False)
+    kid = await make_session()
+    assert await client_auth.linked_plex_account(kid) is None
+    assert await client_auth.linked_plex_account(kid) is None  # cached
+
+
+@respx.mock
+async def test_plex_people_failures():
+    respx.get("https://plex.tv/api/v2/user").mock(side_effect=httpx.ConnectError("x"))
+    assert await client_auth._plex_people() == []
+    settings._values["PLEX_TOKEN"] = ""
+    assert await client_auth._plex_people() == []

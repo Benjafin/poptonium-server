@@ -282,6 +282,76 @@ async def require_plex_user_token(request: Request) -> str:
     return _extract_plex_token(request)  # guaranteed present once the gate passes
 
 
+# ---------- Silo accounts that are also Plex people ----------
+# A person signed in with Silo shares the per-user stores (subtitle prefs) of their
+# Plex account: the Silo account's primary profile is linked to the one Plex person
+# whose email, else username, matches it exactly. Other profiles of the household keep
+# their own store (silo:<user>:<profile>).
+_LINK_TTL = 600
+_plex_people_cache: dict = {"expiry": 0.0, "people": []}
+_link_cache: dict[str, tuple[float, str]] = {}
+
+
+async def _plex_people() -> list[dict]:
+    """The owner and everyone the owner shares with: {account_id, email, username, title}.
+    account_id is what plex_account_id() returns for that person's own token (uuid)."""
+    now = time.time()
+    if _plex_people_cache["expiry"] > now:
+        return _plex_people_cache["people"]
+    people: list[dict] = []
+    if not settings.PLEX_TOKEN:
+        return people
+    hdr = {"X-Plex-Token": settings.PLEX_TOKEN, "Accept": "application/json"}
+    try:
+        me = await http_client().get(PLEX_TV_USER_URL, headers=hdr, timeout=10)
+        if me.status_code == 200:
+            d = me.json()
+            people.append({"account_id": d.get("uuid") or str(d.get("id")), "email": d.get("email"),
+                           "username": d.get("username"), "title": d.get("title")})
+        users = await http_client().get("https://plex.tv/api/users",
+                                        headers={"X-Plex-Token": settings.PLEX_TOKEN}, timeout=15)
+        if users.status_code == 200:
+            for tag in re.findall(r"<User\b[^>]*>", users.text):
+                thumb = _shared_attr(tag, "thumb") or ""
+                m = re.search(r"/users/([0-9a-f]+)/avatar", thumb)
+                uid = _shared_attr(tag, "id")
+                people.append({"account_id": m.group(1) if m else uid, "email": _shared_attr(tag, "email"),
+                               "username": _shared_attr(tag, "username"), "title": _shared_attr(tag, "title")})
+    except Exception as e:
+        log.warning("Plex people list failed: %s", e)
+        return _plex_people_cache["people"]
+    _plex_people_cache.update(expiry=now + _LINK_TTL, people=people)
+    return people
+
+
+async def linked_plex_account(session) -> Optional[str]:
+    """The Plex account id a Silo session shares its per-user stores with, or None."""
+    hit = _link_cache.get(session.identity)
+    if hit and hit[0] > time.time():
+        return hit[1] or None
+    linked = ""
+    try:
+        profiles = (await silo.get_json(session, "profiles")).get("items") or []
+        primary = any(str(p.get("id")) == session.profile_id and p.get("is_primary") for p in profiles)
+    except Exception:
+        primary = False
+    if primary:
+        people = await _plex_people()
+        email = (session.email or "").strip().lower()
+        by_email = [p for p in people if email and (p.get("email") or "").strip().lower() == email]
+        name = (session.username or "").strip().lower()
+        by_name = [p for p in people if name and name in {(p.get("username") or "").lower(),
+                                                          (p.get("title") or "").lower()}]
+        match = by_email if len(by_email) == 1 else (by_name if len(by_name) == 1 else [])
+        if match and match[0].get("account_id"):
+            linked = str(match[0]["account_id"])
+            log.info("Silo %s shares per-user settings with Plex account %s", session.identity, linked)
+    if len(_link_cache) > 4096:
+        _link_cache.clear()
+    _link_cache[session.identity] = (time.time() + _LINK_TTL, linked)
+    return linked or None
+
+
 async def require_plex_account(request: Request) -> str:
     """Dependency: resolve the caller's Plex account id from their token. The
     returned id is authoritative — endpoints MUST key per-user data on it and
@@ -292,7 +362,7 @@ async def require_plex_account(request: Request) -> str:
         session = await silo.session_for(token)
         if session is None:
             raise HTTPException(401, "Sign in to Silo again")
-        return session.identity
+        return await linked_plex_account(session) or session.identity
     if token:
         auth_provider.require_plex_allowed()
     account_id = await plex_account_id(token) if token else None
