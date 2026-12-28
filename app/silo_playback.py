@@ -255,6 +255,10 @@ _PLATFORM_DEFAULTS = {
     "generic": {"video": ["h264"], "audio": ["aac"], "containers": ["mp4", "ts", "hls"],
                 "hdr": False, "form": "mobile", "ass": False},
 }
+# What a Chromecast decodes per codec: it plays AAC and the like in stereo only and
+# passes Dolby through up to 5.1. ClientCodecCapabilitiesV3 can't say this, so it goes
+# on each delivery; Silo then converts the audio and leaves the video alone.
+_CAST_MAX_CHANNELS = {"aac": 2, "mp3": 2, "opus": 2, "vorbis": 2, "flac": 2, "ac3": 6, "eac3": 6}
 _CODEC_ALIASES = {"h265": "hevc", "x264": "h264", "avc": "h264", "mpeg2": "mpeg2video",
                   "dca": "dts", "dts-hd": "dts", "pcm_s16le": "pcm", "mp4a": "aac"}
 
@@ -362,6 +366,13 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
     if protocol != "hls" and direct_stream and platform != "ios":
         deliveries["progressive"] = _delivery(True, ["mkv", "mp4"], video, converted_audio, plat,
                                               embedded_text=False)
+    if platform == "chromecast":
+        for d in deliveries.values():
+            d["max_channels_by_codec"] = dict(_CAST_MAX_CHANNELS)
+        if not direct_stream:
+            # The receiver's last resort after a stream it could not play: H.264 and
+            # stereo AAC, so nothing else is copied into it.
+            deliveries["hls"].update(video_codecs=["h264"], audio_decode_codecs=["aac"])
     try:
         offset = max(0.0, float(q.get("offset") or 0))
     except ValueError:
@@ -383,6 +394,12 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
         cap = int(q.get("maxVideoBitrate") or 0)
     except ValueError:
         cap = 0
+    if (platform == "chromecast" and not direct_stream and q.get("directStreamAudio") == "0"
+            and version.get("codec_video") == "h264" and version.get("bitrate")):
+        # The receiver's very last try. H.264 with stereo AAC would be copied again; Silo
+        # re-encodes only for a reason, so ask for clearly less than the source.
+        under = int(version["bitrate"] * 0.8)
+        cap = min(cap, under) if cap > 0 else under
     if cap > 0:
         body["bandwidth_cap_kbps"] = cap
     audio_pick = pick.get("audio")

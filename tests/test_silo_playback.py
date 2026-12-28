@@ -803,3 +803,67 @@ async def test_slow_subtitle_extraction_answers_503_then_serves_from_cache(monke
     assert done.status_code == 200 and done.text.startswith("1\n00:00:01,000")
     assert cached.status_code == 200
     assert upstream.call_count == 1
+
+
+CAST_CAPS = json.dumps({
+    "video_evidence": "declared", "audio_evidence": "declared", "codecs_video": ["h264", "hevc", "vp9", "vp8"],
+    "codecs_video_hardware": ["h264", "hevc", "vp9", "vp8"],
+    "codecs_audio": ["aac", "mp3", "ac3", "eac3", "opus", "vorbis", "flac"],
+    "containers": ["mp4", "mov", "mkv", "matroska", "webm", "hls", "mpegts"], "hdr": False, "max_resolution": "1080p"})
+
+
+async def _cast_body(version=None, headers=None, **params):
+    """The playback/start body for a receiver request (or another platform's)."""
+    from fastapi import Request
+    from urllib.parse import urlencode as enc
+    q = enc({"clientCapabilities": CAST_CAPS, "directPlay": 0, **params})
+    request = Request({"type": "http", "method": "GET", "path": "/", "query_string": q.encode(), "headers": [
+        (k.lower().encode(), v.encode()) for k, v in (headers or {"X-Plex-Platform": "Chromecast"}).items()]})
+    s = await silo.session_for(TOKEN)
+    return pb.start_body(request, s, "inst-1", {"file_id": "42", **(version or {})}, {}, pb._platform(request))
+
+
+async def test_chromecast_channel_limits_on_every_delivery():
+    """A Chromecast plays AAC in stereo only and Dolby up to 5.1. Without the limit Silo
+    copied 5.1 AAC, which the device refuses at once."""
+    b = await _cast_body(directPlay=1)
+    d = b["client_playback_context"]["deliveries"]
+    assert set(d) == {"original_http", "hls", "progressive"}
+    for delivery in d.values():
+        assert delivery["max_channels_by_codec"] == {"aac": 2, "mp3": 2, "opus": 2, "vorbis": 2, "flac": 2,
+                                                     "ac3": 6, "eac3": 6}
+        # Only the audio needs converting: HEVC stays allowed, Dolby still passes.
+        assert "hevc" in delivery["video_codecs"] and "eac3" in delivery["audio_decode_codecs"]
+    assert "max_channels_by_codec" not in b["client_capabilities"]  # Silo refuses unknown fields there
+
+
+async def test_chromecast_fallbacks_leave_nothing_to_copy():
+    b = await _cast_body(directStream=0)
+    d = b["client_playback_context"]["deliveries"]
+    assert "progressive" not in d and d["original_http"]["enabled"] is False
+    assert d["hls"]["video_codecs"] == ["h264"] and d["hls"]["audio_decode_codecs"] == ["aac"]
+    assert "h264_8bit_only_v1" in d["hls"]["features"] and "bandwidth_cap_kbps" not in b
+    only_audio = (await _cast_body(directStreamAudio=0))["client_playback_context"]["deliveries"]
+    assert only_audio["progressive"]["audio_decode_codecs"] == ["aac"]
+    assert "hevc" in only_audio["progressive"]["video_codecs"]
+
+
+@pytest.mark.parametrize("version,params,cap", [
+    ({"codec_video": "h264", "bitrate": 5000}, {}, 4000),
+    ({"codec_video": "h264", "bitrate": 5000}, {"maxVideoBitrate": 2000}, 2000),
+    ({"codec_video": "h264", "bitrate": 5000}, {"maxVideoBitrate": 9000}, 4000),
+    ({"codec_video": "hevc", "bitrate": 5000}, {}, None),   # re-encoded anyway, at full quality
+    ({"codec_video": "h264"}, {}, None),
+])
+async def test_chromecast_last_try_reencodes_h264_too(version, params, cap):
+    b = await _cast_body(version, directStream=0, directStreamAudio=0, **params)
+    assert b.get("bandwidth_cap_kbps") == cap
+
+
+@pytest.mark.parametrize("platform", ["iOS", "Android", "Generic"])
+async def test_other_platforms_keep_their_deliveries(platform):
+    b = await _cast_body({"codec_video": "h264", "bitrate": 5000}, headers={"X-Plex-Platform": platform},
+                         directStream=0, directStreamAudio=0)
+    d = b["client_playback_context"]["deliveries"]
+    assert all("max_channels_by_codec" not in x for x in d.values())
+    assert "hevc" in d["hls"]["video_codecs"] and "bandwidth_cap_kbps" not in b

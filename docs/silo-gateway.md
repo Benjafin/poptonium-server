@@ -105,6 +105,18 @@ derived from `X-Plex-Client-Profile-Extra`, `X-Plex-Platform` (query and header)
 default: H.264, AAC, mp4/ts/hls. Stream choices come from `PUT /library/parts/{id}`; `subtitles=burn`
 burns image subtitles in.
 
+A Chromecast plays AAC, MP3, Opus, Vorbis and FLAC in stereo only and passes AC3 and E-AC3
+through up to 5.1. For the receiver every delivery therefore carries `max_channels_by_codec`:
+Silo converts only the audio (to stereo AAC) and copies the video. The receiver's fallbacks
+really change the stream:
+
+- `directStream=0`: HLS with H.264 and stereo AAC. Anything but 8-bit H.264 is re-encoded.
+- `directStream=0&directStreamAudio=0` (its last try): H.264 is re-encoded as well. Silo does
+  that only for a reason, so the gateway asks for 80% of the source bitrate, which can lower
+  the resolution.
+- `directStreamAudio=0` alone: the audio becomes stereo AAC. Stereo AAC is still copied, as
+  Silo has no way to re-encode only that.
+
 All media flows through the gateway. Playlists are rewritten so every URI is a gateway
 URL carrying `X-Plex-Token`. Live sessions are kept in SQLite, so a backend restart does not
 break a running stream. Media of a session that no longer runs answers **410** with
