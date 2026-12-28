@@ -9,6 +9,7 @@ collection edits) answer 501 so the apps can tell "not here" from a failure.
 """
 
 import asyncio
+import itertools
 import json
 import random
 import re
@@ -502,99 +503,50 @@ async def live_sessions(s: silo.SiloSession) -> list:
     return out
 
 
+HISTORY_BATCH = 10  # titles read from Silo at the same time
+
+
 async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -> list:
-    """Recently watched as Plex history Metadata (newest first): real plays only. An
-    admin sees the plays finished on Silo by everyone; the profile's own history
-    (imported plays included, manual watched marks left out) is merged in.
-    ``accountID`` is the Silo profile id (see ``accounts``)."""
-    entries: list[tuple[str, str, str]] = []  # (watched_at, media_item_id, profile_id)
-    admin = False
-    try:
-        data = await silo.get_json(s, "admin/playback-history", {"completed": "true", "limit": min(n, 200)})
-        admin = True
-        entries += [(r.get("ended_at") or "", str(r.get("media_item_id")), str(r.get("profile_id")))
-                    for r in data.get("items") or [] if watched_enough(r)]
-        _profile_names.update({str(r.get("profile_id")): r.get("profile_name") or r.get("username")
-                               for r in data.get("items") or []})
-    except HTTPException as e:
-        if e.status_code not in (403, 404, 422):
-            raise
-    # The profile's own history, imported plays included. Silo pages it in short
-    # windows, so read on until there are enough. Like Plex's history, only real
-    # plays count: "mark as watched" entries (source "manual") are not views.
-    _profile_names[s.profile_id] = s.profile_name
-    params: dict = {"limit": 60}
-    kept = 0
-    for _ in range(HISTORY_PAGES):
-        own = await silo.get_json(s, "history", params)
-        for card in own.get("items") or []:
-            w = card.get("watch") or {}
-            if w.get("source") == "manual" or not w.get("completed", True):
-                continue
-            if admin and w.get("source") == "playback" and not await _own_play_counts(
-                    s, str(w.get("media_item_id") or card.get("content_id")), w.get("watched_at")):
-                continue
-            entries.append((w.get("watched_at") or "", str(w.get("media_item_id") or card.get("content_id")),
-                            s.profile_id))
-            kept += 1
-        cursor = (own.get("page") or {}).get("next_cursor")
-        if kept >= n or not cursor or not (own.get("page") or {}).get("has_more", True):
+    """Recently watched, server-wide, as Plex history Metadata (newest first): the
+    saved plays of everyone (silo_history), each rendered as the viewer. A title the
+    viewer's profile can't open is left out, and card state is the viewer's own.
+    ``accountID`` names the watcher (see ``accounts``)."""
+    from . import silo_history
+    kind = {"1": "movie", "4": "show"}.get(plex_type or "")
+    rows = [r for r in await silo_history.saved() if not kind or r.get("kind") == kind]
+    titles = list(dict.fromkeys(r["rk"] for r in rows))
+    cards: dict[str, Optional[dict]] = {}
+    shown: list = []
+    for i in range(0, len(titles), HISTORY_BATCH):
+        batch = titles[i:i + HISTORY_BATCH]
+        down = False
+        for rk, card in zip(batch, await asyncio.gather(*[item_metadata(s, rk) for rk in batch],
+                                                        return_exceptions=True)):
+            if isinstance(card, HTTPException) and card.status_code != 401:
+                down = down or card.status_code >= 500
+                cards[rk] = None  # not visible to this profile, or gone
+            elif isinstance(card, BaseException):
+                raise card
+            else:
+                cards[rk] = card
+        # Only plays newer than the first title not read yet: an older play of a title
+        # already read must not take the place of a newer one still to come.
+        ready = itertools.takewhile(lambda r: r["rk"] in cards, rows)
+        shown = [r for r in ready if cards[r["rk"]]]
+        if down or len(shown) >= n:
             break
-        params = {"limit": 60, "cursor": cursor}
-    entries.sort(key=lambda e: e[0], reverse=True)
-    seen, out = set(), []
-    for watched_at, rk, profile in entries:
-        if (rk, profile) in seen:
-            continue
-        seen.add((rk, profile))
-        try:
-            m = await item_metadata(s, rk)
-        except HTTPException:
-            continue
-        if plex_type == "1" and m.get("type") != "movie" or plex_type == "4" and m.get("type") != "episode":
-            continue
-        m["accountID"] = profile
-        m["viewedAt"] = sm.epoch(watched_at)
-        out.append(m)
-        if len(out) >= n:
-            break
-    return out
-
-
-_profile_names: dict[str, str] = {}
-HISTORY_PAGES = 12
-
-
-def watched_enough(play: dict) -> bool:
-    """A Silo play counts as watched only when at least half the runtime actually
-    played. A play that seeked to the end (a quick test) reaches "completed" with a
-    few seconds played; Plex would not list that as a view either."""
-    played, duration = play.get("played_seconds"), play.get("duration_seconds")
-    if played is None or not duration:
-        return True
-    return float(played) >= 0.5 * float(duration)
-
-
-async def _own_play_counts(s: silo.SiloSession, media_item_id: str, watched_at: Optional[str]) -> bool:
-    """For a Silo play in the profile's own history (which carries no played time),
-    the admin record of that play decides (watched_enough). Unknown counts."""
-    try:
-        data = await silo.get_json(s, "admin/playback-history", {
-            "completed": "true", "media_item_id": media_item_id, "profile_id": s.profile_id, "limit": 20})
-    except HTTPException:
-        return True
-    when = sm.epoch(watched_at)
-    best = None
-    for r in data.get("items") or []:
-        ended = sm.epoch(r.get("ended_at"))
-        if when and ended and abs(ended - when) <= 300 and (best is None or abs(ended - when) < best[0]):
-            best = (abs(ended - when), r)
-    return watched_enough(best[1]) if best else True
+    return [dict(cards[r["rk"]], accountID=r["who"], viewedAt=r["at"]) for r in shown[:n]]
 
 
 async def accounts(s: silo.SiloSession) -> list:
-    """Silo profiles seen in history, as Plex /accounts entries."""
-    return [{"id": pid, "name": name} for pid, name in _profile_names.items() if name]
+    """The watchers named in the saved history, as Plex /accounts entries: the same
+    names Plex shows (Plex account names, or Silo profile names for Silo plays)."""
+    from . import silo_history
+    names = {}
+    for row in await silo_history.saved():
+        if row.get("name"):
+            names.setdefault(row["who"], row["name"])
+    return [{"id": who, "name": name} for who, name in names.items()]
 
 
 @router.get("/library/sections/{key}/all")

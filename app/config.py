@@ -163,6 +163,9 @@ CONFIG_KEYS = (
     # Silo (optional): a second media server the apps reach through the gateway
     # at /silo. Empty means no Silo; Plex stays the default either way.
     "SILO_URL",
+    # Silo admin API key (optional): lets the backend read everyone's Silo plays for
+    # the server-wide Recently Watched shelf. Without it that shelf is empty on Silo.
+    "SILO_ADMIN_API_KEY",
     # Which sign-in the apps may use: plex, silo or both (empty means both).
     "AUTH_PROVIDER",
     "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_USERNAME", "OPENSUBTITLES_PASSWORD",
@@ -171,7 +174,7 @@ CONFIG_KEYS = (
     "PUBLIC_URL",
 )
 SECRET_KEYS = frozenset({
-    "PLEX_TOKEN", "MDBLIST_API_KEY", "OVERSEERR_API_KEY", "HOLYARRS_API_KEY",
+    "PLEX_TOKEN", "MDBLIST_API_KEY", "OVERSEERR_API_KEY", "HOLYARRS_API_KEY", "SILO_ADMIN_API_KEY",
     "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_PASSWORD",
 })
 

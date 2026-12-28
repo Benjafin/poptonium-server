@@ -110,10 +110,7 @@ after 5 idle minutes.
   - Plex collections: the Silo server collection with the same title (Silo imports them).
   - Who's watching: Silo's live sessions the profile may see (every account for an admin,
     the household for its manager).
-  - Recently watched: real plays only, like Plex. For an admin, plays finished on Silo by
-    everyone, merged with the profile's own history (imported plays included); otherwise
-    the profile's own. "Mark as watched" entries are left out, and so are Silo plays where
-    less than half the runtime actually played (seeking to the end is not a view).
+  - Recently watched: everyone's plays, like Plex (see "Recently Watched for everyone").
   - Silo's "added" dates are when Silo scanned the files, so "added in the last N days"
     matches everything right after an import.
 - Per-user settings (per-series subtitle prefs): a Silo account's primary profile shares the
@@ -124,6 +121,36 @@ after 5 idle minutes.
 - Not on Silo (listed in `capabilities.silo.unsupported`): split audio, backend subtitle
   extraction (`/library/streams` replaces it), OpenSubtitles upload, poster changes,
   collection edits, Plex Home users.
+
+## Recently Watched for everyone
+
+On Silo the shelf shows the plays of the whole server, as it does on Plex. Set
+`SILO_ADMIN_API_KEY` (admin: Integrations, Silo) to a Silo admin's API key; without it the
+shelf is empty on Silo.
+
+A background job (`app/silo_history.py`) runs at startup and every 12 minutes. It never runs
+as part of a home-screen request. It merges:
+
+- **Plex's server-wide history** (the last 400 plays). Each title is mapped to its Silo movie
+  or series by TMDB, TVDB or IMDb id, TMDB first. Titles Silo doesn't have are left out until
+  Silo has them. The Plex account id is kept, so names and avatars match the Plex shelf.
+- **Silo's playback history** (`GET /api/v2/admin/playback-history`, all accounts), completed
+  plays where at least half the runtime played. "Mark as watched" and imported entries are not
+  in it. These carry `silo:<profile>` and the profile name.
+
+The list (newest first, at most 400 plays) is saved in SQLite, so it survives a restart. When
+Plex is down, emptied or no longer configured, its saved rows stay and age out as new plays
+arrive. With no Plex from the start it holds Silo plays only. When Silo can't be read the
+saved list stays as it is.
+
+Showing the shelf only reads that list. Every title is opened with the viewer's own Silo
+session: one their profile can't open is left out, and watched state is the viewer's own. The
+shelf names who watched a title, like the Plex shelf, and nothing more.
+
+The job only reads from Silo. It doesn't sign in as anyone and keeps no Silo admin login. Its
+one side effect: Silo updates "last active" (`last_active_at`) of the account that **owns the
+API key** each time the key is used, so that admin always looks recently active. Other
+accounts, their "last active" and their login sessions are not touched.
 
 ## HolyArrs: requests credited to the person
 

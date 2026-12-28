@@ -7,6 +7,7 @@ reverse-proxy prefix. ``/poptonium`` is canonical (exposed via the Plex SWAG dom
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -46,6 +47,7 @@ from . import (
     share,
     silo,
     silo_gateway,
+    silo_history,
     silo_playback,
     subtitle_prefs,
 )
@@ -171,6 +173,10 @@ async def startup():
         # Stop Silo playback sessions nobody uses any more (Silo limits transcodes).
         scheduler_mod.scheduler.add_job(silo_playback.reap_idle, "interval", seconds=60,
                                         id="silo_reaper", name="Silo idle playback cleanup")
+        # Server-wide Recently Watched on Silo, collected in the background only.
+        scheduler_mod.scheduler.add_job(silo_history.refresh, "interval", minutes=silo_history.REFRESH_MINUTES,
+                                        id="silo_history", name="Silo Recently Watched collection",
+                                        next_run_time=datetime.now(), misfire_grace_time=600)
     scheduler_mod.scheduler.start()
     # Nightly library-ratings sync per config.
     schedule_library_sync(await get_ratings_sync_config())

@@ -8,10 +8,10 @@ import httpx
 import pytest
 import respx
 
-from app import cast_screen, section_resolve, sections, share, silo
+from app import cast_screen, section_resolve, sections, share, silo, silo_history
 from app import silo_gateway as gw
 from app.config import settings
-from app.db import get_db
+from app.db import get_db, meta_set
 from tests.silo_helpers import SILO, TOKEN, auth, client_for, make_session, silo_on  # noqa: F401
 from tests.test_silo_gateway import EPISODE, MOVIE, SERIES
 
@@ -263,13 +263,9 @@ async def test_sessions_and_history_sections_from_silo():
     respx.get(f"{SILO}/catalog/series/series-tvdb-9/seasons").mock(return_value=httpx.Response(200, json={"items": []}))
     respx.get(f"{SILO}/catalog/items/series-tvdb-9").mock(return_value=httpx.Response(200, json=SERIES))
     respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(return_value=httpx.Response(200, json=MOVIE))
-    respx.get(f"{SILO}/admin/playback-history").mock(return_value=httpx.Response(200, json={"items": [
-        {"media_item_id": "movie-tmdb-1", "profile_id": "p2", "profile_name": "Kid",
-         "ended_at": "2026-12-27T10:00:00Z", "completed": True}]}))
-    respx.get(f"{SILO}/history").mock(return_value=httpx.Response(200, json={"items": [
-        {"content_id": "series-tvdb-9", "watch": {"media_item_id": "episode-tvdb-9-1-2",
-                                                  "watched_at": "2026-12-28T10:00:00Z", "completed": True}},
-        {"content_id": "movie-tmdb-1", "watch": {"media_item_id": "movie-tmdb-1", "completed": False}}]}))
+    await meta_set(silo_history.META_KEY, json.dumps({"rows": [
+        {"at": 1798452000, "rk": "series-tvdb-9", "kind": "show", "src": "plex", "ref": "5", "who": "1", "name": "Ann"},
+        {"at": 1798365600, "rk": "movie-tmdb-1", "kind": "movie", "src": "silo", "who": "silo:p2", "name": "Kid"}]}))
     await _add_section("Who's watching", "sessions", {})
     await _add_section("Recently watched", "history", {"limit": 10})
     async with client_for(sections.router) as ac:
@@ -279,7 +275,7 @@ async def test_sessions_and_history_sections_from_silo():
     assert live["user_title"] == "Kid" and live["player"] == "iPhone" and live["player_state"] == "paused"
     assert live["view_offset"] == 61000 and live["title"] == "Show" and live["episode_label"] == "S1·E2 · Two"
     hist = by_title["Recently watched"]["items"]
-    assert [h["rating_key"] for h in hist] == ["series-tvdb-9", "movie-tmdb-1"]  # newest first, episodes as shows
+    assert [h["rating_key"] for h in hist] == ["series-tvdb-9", "movie-tmdb-1"]  # newest first, everyone
     assert hist[0]["user_title"] == "Ann" and hist[1]["user_title"] == "Kid"
 
 
@@ -287,68 +283,6 @@ async def test_sessions_and_history_sections_from_silo():
 async def test_sessions_fall_back_to_household_then_nothing():
     respx.get(f"{SILO}/admin/sessions").mock(return_value=httpx.Response(403))
     respx.get(f"{SILO}/profiles/household/sessions").mock(return_value=httpx.Response(403))
-    respx.get(f"{SILO}/admin/playback-history").mock(return_value=httpx.Response(403))
-    respx.get(f"{SILO}/history").mock(return_value=httpx.Response(200, json={"items": []}))
     s = await silo.session_for(TOKEN)
     assert await gw.live_sessions(s) == []
     assert await gw.watch_history(s, 10, None) == []
-
-
-@respx.mock
-async def test_history_pages_on_and_leaves_out_manual_marks():
-    """Silo pages history in short windows; marks made with "mark as watched" are not
-    plays (Plex's history leaves them out too), so the shelf skips them and reads on."""
-    respx.get(f"{SILO}/admin/playback-history").mock(return_value=httpx.Response(403))
-    respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(return_value=httpx.Response(200, json=MOVIE))
-    respx.get(f"{SILO}/catalog/items/movie-tmdb-2").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-2", title="Old")))
-    route = respx.get(f"{SILO}/history").mock(side_effect=[
-        httpx.Response(200, json={"items": [
-            {"content_id": "movie-tmdb-9", "watch": {"media_item_id": "movie-tmdb-9", "source": "manual",
-                                                     "watched_at": "2026-12-28T12:48:00Z", "completed": True}}],
-            "page": {"next_cursor": "c2", "has_more": True}}),
-        httpx.Response(200, json={"items": [
-            {"content_id": "movie-tmdb-1", "watch": {"media_item_id": "movie-tmdb-1", "source": "import",
-                                                     "watched_at": "2026-12-25T19:27:00Z", "completed": True}},
-            {"content_id": "movie-tmdb-2", "watch": {"media_item_id": "movie-tmdb-2", "source": "playback",
-                                                     "watched_at": "2026-12-20T10:00:00Z", "completed": True}}],
-            "page": {"has_more": False}}),
-    ])
-    s = await silo.session_for(TOKEN)
-    out = await gw.watch_history(s, 10, None)
-    assert [m["ratingKey"] for m in out] == ["movie-tmdb-1", "movie-tmdb-2"]
-    assert route.calls[1].request.url.params["cursor"] == "c2"
-
-
-@respx.mock
-async def test_history_leaves_out_plays_that_skipped_to_the_end():
-    """A Silo play counts only when at least half the runtime played: a quick test that
-    seeked to the end is "completed" with seconds played."""
-    respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(return_value=httpx.Response(200, json=MOVIE))
-    respx.get(f"{SILO}/catalog/items/movie-tmdb-2").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-2")))
-    respx.get(f"{SILO}/catalog/items/movie-tmdb-3").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-3")))
-    respx.get(f"{SILO}/catalog/items/movie-tmdb-4").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-4")))
-
-    def admin_history(request):
-        item = request.url.params.get("media_item_id")
-        if item == "movie-tmdb-3":  # the own-history play below: 65 s of 2498 s
-            return httpx.Response(200, json={"items": [{"media_item_id": item, "ended_at": "2026-12-26T12:25:21Z",
-                                                        "played_seconds": 64.7, "duration_seconds": 2498}]})
-        if item == "movie-tmdb-4":
-            return httpx.Response(200, json={"items": []})  # no admin record: counts
-        return httpx.Response(200, json={"items": [
-            {"media_item_id": "movie-tmdb-1", "profile_id": "p2", "profile_name": "Kid",
-             "ended_at": "2026-12-27T10:00:00Z", "played_seconds": 11.8, "duration_seconds": 2660},
-            {"media_item_id": "movie-tmdb-2", "profile_id": "p2", "profile_name": "Kid",
-             "ended_at": "2026-12-26T10:00:00Z", "played_seconds": 2500, "duration_seconds": 2660}]})
-    respx.get(f"{SILO}/admin/playback-history").mock(side_effect=admin_history)
-    respx.get(f"{SILO}/history").mock(return_value=httpx.Response(200, json={"items": [
-        {"content_id": "movie-tmdb-3", "watch": {"media_item_id": "movie-tmdb-3", "source": "playback",
-                                                 "watched_at": "2026-12-26T12:25:20Z", "completed": True}},
-        {"content_id": "movie-tmdb-4", "watch": {"media_item_id": "movie-tmdb-4", "source": "playback",
-                                                 "watched_at": "2026-12-25T12:00:00Z", "completed": True}}]}))
-    s = await silo.session_for(TOKEN)
-    out = await gw.watch_history(s, 10, None)
-    assert [m["ratingKey"] for m in out] == ["movie-tmdb-2", "movie-tmdb-4"]
-    assert gw.watched_enough({"played_seconds": None, "duration_seconds": 100})
-    assert gw.watched_enough({"played_seconds": 50, "duration_seconds": 100})
-    assert not gw.watched_enough({"played_seconds": 49, "duration_seconds": 100})

@@ -822,7 +822,7 @@ async def _resolve_history(cfg: dict) -> list[dict]:
         else:
             content_rk = str(m.get("ratingKey", ""))
             title = m.get("title", "")
-            ctype = "movie"
+            ctype = m.get("type") if m.get("type") == "show" else "movie"  # Silo sends shows
             art = m.get("art")
             thumb = m.get("thumb")
         if not content_rk:
