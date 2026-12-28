@@ -197,4 +197,7 @@ not possible the ask is made with the owner key, so requests always work.
   ends their asks use the owner key until they next sign in in the app. One Silo account is
   one HolyArrs person; link an existing person's Silo account in HolyArrs (user card,
   media link) so the sign-in lands on them instead of making a new member.
+  At that first sign-in their Silo email address is also filled in for HolyArrs' alerts
+  ("your request is ready") when they have none there. A set address is never changed, and
+  it is done once per person: clearing it in HolyArrs keeps it cleared.
 - **Plex users:** their asks use the owner key, so HolyArrs shows the owner as the asker.

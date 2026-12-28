@@ -136,3 +136,78 @@ async def test_person_ask_errors_use_the_owner_key(monkeypatch):
 
 async def test_no_token_no_person():
     assert await hp.person_for(None) is None
+
+
+# ---------- alert address ----------
+
+ALERTS = {"email": "", "discord_id": "42", "pushover_key": "pk", "new_episodes": True}
+
+
+@pytest.fixture
+async def _fresh_offers():
+    await hp._email_offered("silo:7")
+    db = await hp.get_db()
+    try:
+        await db.execute("DELETE FROM holyarrs_email_offered")
+        await db.commit()
+    finally:
+        await db.close()
+
+
+def _mock_sign_in():
+    respx.post(f"{HA}/auth/media-server/silo").mock(return_value=httpx.Response(
+        200, json={"name": "ann", "csrf": "csrf-1"}, headers=OK_SESSION))
+
+
+@respx.mock
+async def test_first_sign_in_fills_an_empty_alert_address_once(_fresh_offers):
+    _mock_sign_in()
+    get = respx.get(f"{HA}/my/alerts").mock(return_value=httpx.Response(
+        200, json=ALERTS, headers={"set-cookie": "holyarrs_session=sess-2; Path=/"}))
+    put = respx.put(f"{HA}/my/alerts").mock(return_value=httpx.Response(200, json=ALERTS))
+    assert await hp.sign_in_silo("7", "ann", "pw", "ann@example.com")
+    sent = put.calls[0].request
+    assert json.loads(sent.content) == {**ALERTS, "email": "ann@example.com"}  # the rest unchanged
+    assert get.calls[0].request.headers["Cookie"] == "holyarrs_session=sess-1"
+    assert sent.headers["Cookie"] == "holyarrs_session=sess-2" and sent.headers["X-CSRF-Token"] == "csrf-1"
+    # They clear it later: the next sign-in leaves it empty.
+    assert await hp.sign_in_silo("7", "ann", "pw", "ann@example.com")
+    assert get.call_count == 1 and put.call_count == 1
+
+
+@respx.mock
+async def test_a_set_alert_address_is_never_changed_even_after_clearing(_fresh_offers):
+    _mock_sign_in()
+    get = respx.get(f"{HA}/my/alerts").mock(return_value=httpx.Response(200, json={**ALERTS, "email": "own@example.com"}))
+    put = respx.put(f"{HA}/my/alerts").mock(return_value=httpx.Response(200, json={}))
+    await hp.sign_in_silo("7", "ann", "pw", "ann@example.com")
+    get.mock(return_value=httpx.Response(200, json=ALERTS))
+    await hp.sign_in_silo("7", "ann", "pw", "ann@example.com")
+    assert not put.called
+
+
+@respx.mock
+@pytest.mark.parametrize("email", [None, "", "  "])
+async def test_no_silo_address_nothing_to_offer(email, _fresh_offers):
+    _mock_sign_in()  # an alerts call would fail the test: it is not mocked
+    assert await hp.sign_in_silo("7", "ann", "pw", email)
+    assert not await hp._email_offered("silo:7")
+
+
+@respx.mock
+@pytest.mark.parametrize("broken", ["get", "put", "down", "shape"])
+async def test_alert_address_trouble_never_breaks_the_sign_in(broken, _fresh_offers):
+    _mock_sign_in()
+    get = respx.get(f"{HA}/my/alerts").mock(return_value=httpx.Response(200, json=ALERTS))
+    put = respx.put(f"{HA}/my/alerts").mock(return_value=httpx.Response(200, json=ALERTS))
+    if broken == "get":
+        get.mock(return_value=httpx.Response(500))
+    elif broken == "put":
+        put.mock(return_value=httpx.Response(400))
+    elif broken == "down":
+        get.mock(side_effect=httpx.ConnectError("x"))
+    else:
+        get.mock(return_value=httpx.Response(200, json=["odd"]))
+    assert await hp.sign_in_silo("7", "ann", "pw", "ann@example.com")
+    assert not await hp._email_offered("silo:7")  # tried again at the next sign-in
+    assert (await hp._get("silo:7"))["cookies"]

@@ -90,8 +90,9 @@ def _session_from(resp, jar: Optional[dict] = None) -> Optional[tuple[dict, str]
 
 # ---------- Silo ----------
 
-async def sign_in_silo(user_id: str, username: str, password: str) -> bool:
-    """Sign a Silo user in to HolyArrs with the password they just gave the gateway."""
+async def sign_in_silo(user_id: str, username: str, password: str, email: Optional[str] = None) -> bool:
+    """Sign a Silo user in to HolyArrs with the password they just gave the gateway.
+    ``email`` is their Silo address, for HolyArrs' alerts (see ``offer_email``)."""
     if not enabled():
         return False
     person = f"silo:{user_id}"
@@ -108,7 +109,53 @@ async def sign_in_silo(user_id: str, username: str, password: str) -> bool:
         return False
     await _put(person, got[0], got[1])
     log.info("HolyArrs: %s signed in, asks are credited to them", person)
+    try:
+        await offer_email(person, email)
+    except Exception as e:
+        log.info("HolyArrs alert address for %s not set: %s", person, e)
     return True
+
+
+async def _email_offered(person: str, mark: bool = False) -> bool:
+    db = await get_db()
+    try:
+        await db.execute("CREATE TABLE IF NOT EXISTS holyarrs_email_offered "
+                         "(person TEXT PRIMARY KEY, offered_at REAL NOT NULL)")
+        if mark:
+            await db.execute("INSERT OR IGNORE INTO holyarrs_email_offered VALUES (?, ?)", (person, time.time()))
+            await db.commit()
+            return True
+        cur = await db.execute("SELECT 1 FROM holyarrs_email_offered WHERE person = ?", (person,))
+        return await cur.fetchone() is not None
+    finally:
+        await db.close()
+
+
+async def _as_person(person: str, method: str, path: str, body: Optional[dict] = None):
+    """A HolyArrs call with the person's own session; keeps a rotated session cookie."""
+    row = await _get(person)
+    cookies = json.loads(row["cookies"])
+    r = await http_client().request(method, f"{_base()}/api/v1/{path}", json=body, timeout=15,
+                                    headers={"Cookie": _cookie_header(cookies), "X-CSRF-Token": row["csrf"]})
+    rotated = {k: v for k, v in r.cookies.items() if k.startswith("holyarrs_session")}
+    if rotated:
+        await _put(person, {**cookies, **rotated}, row["csrf"])
+    if r.status_code != 200:
+        raise RuntimeError(f"{method} {path} -> {r.status_code}")
+    return r.json()
+
+
+async def offer_email(person: str, email: Optional[str]) -> None:
+    """Give HolyArrs the person's Silo address for its alerts ("your request is ready")
+    when they have none there. Once per person: whoever clears it later keeps it empty."""
+    email = (email or "").strip()
+    if not email or await _email_offered(person):
+        return
+    targets = await _as_person(person, "GET", "my/alerts")
+    if not (targets.get("email") or "").strip():
+        await _as_person(person, "PUT", "my/alerts", {**targets, "email": email})
+        log.info("HolyArrs: %s gets alerts at their Silo address", person)
+    await _email_offered(person, mark=True)
 
 
 # ---------- asking ----------
