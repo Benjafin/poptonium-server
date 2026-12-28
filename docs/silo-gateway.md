@@ -230,3 +230,27 @@ not possible the ask is made with the owner key, so requests always work.
   ("your request is ready") when they have none there. A set address is never changed, and
   it is done once per person: clearing it in HolyArrs keeps it cleared.
 - **Plex users:** their asks use the owner key, so HolyArrs shows the owner as the asker.
+
+## Copied Plex preferences: one refresh at the first sign-in
+
+People's Plex audio and subtitle preferences can be copied into their Silo profiles by hand
+before they start using Silo. The first time such a person signs in to Silo through the app,
+the gateway takes their Plex preferences over once more, so changes made on Plex since then
+are not lost. It does so in the background with their own Silo session, and only while audio
+language, subtitle language and subtitle mode are all still what was copied. Anything a person
+changed in Silo stays, and nobody is notified.
+
+The gateway has to know what was copied. One-time import, for every installation (each has its
+own database, so also after moving to another container):
+
+1. Put the file next to the database, as `/data/silo-prefs-copied.json`:
+   `{"people": [{"user_id": "2", "profile_id": "...", "copied": {"language": "en",
+   "subtitle_language": "en", "subtitle_mode": "auto"}}]}` (Silo's ids; empty = no language).
+2. Restart. The log says `Copied Silo preferences: N people imported`. The file may stay or be
+   removed; reading it again changes nothing for people already known.
+
+Per person it ends with one of: refreshed from Plex, still the same on Plex, or left alone
+because of a change in Silo. After that it never runs again for them. When Plex can't be read
+or the write fails, the next sign-in tries again. People without a record, other profiles of a
+household and people matching no Plex account are left alone. The Plex values come from the
+Plex server's account list (`/accounts`).

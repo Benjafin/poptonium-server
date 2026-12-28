@@ -50,6 +50,7 @@ from . import (
     silo_history,
     silo_people,
     silo_playback,
+    silo_prefs_copy,
     subtitle_prefs,
 )
 
@@ -173,6 +174,7 @@ async def startup():
                                     id="popular_refresh", name="Popular items refresh")
     if silo.configured():
         await silo_gateway.forget_automatic_offs()
+        await silo_prefs_copy.import_copied()
         # Stop Silo playback sessions nobody uses any more (Silo limits transcodes).
         scheduler_mod.scheduler.add_job(silo_playback.reap_idle, "interval", seconds=60,
                                         id="silo_reaper", name="Silo idle playback cleanup")

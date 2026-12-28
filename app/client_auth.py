@@ -304,7 +304,8 @@ async def _plex_people() -> list[dict]:
         me = await http_client().get(PLEX_TV_USER_URL, headers=hdr, timeout=10)
         if me.status_code == 200:
             d = me.json()
-            people.append({"account_id": d.get("uuid") or str(d.get("id")), "email": d.get("email"),
+            # The owner is always account 1 on their own server.
+            people.append({"account_id": d.get("uuid") or str(d.get("id")), "server_id": "1", "email": d.get("email"),
                            "username": d.get("username"), "title": d.get("title")})
         users = await http_client().get("https://plex.tv/api/users",
                                         headers={"X-Plex-Token": settings.PLEX_TOKEN}, timeout=15)
@@ -313,7 +314,7 @@ async def _plex_people() -> list[dict]:
                 thumb = _shared_attr(tag, "thumb") or ""
                 m = re.search(r"/users/([0-9a-f]+)/avatar", thumb)
                 uid = _shared_attr(tag, "id")
-                people.append({"account_id": m.group(1) if m else uid, "email": _shared_attr(tag, "email"),
+                people.append({"account_id": m.group(1) if m else uid, "server_id": uid, "email": _shared_attr(tag, "email"),
                                "username": _shared_attr(tag, "username"), "title": _shared_attr(tag, "title")})
     except Exception as e:
         log.warning("Plex people list failed: %s", e)
@@ -327,27 +328,34 @@ async def linked_plex_account(session) -> Optional[str]:
     hit = _link_cache.get(session.identity)
     if hit and hit[0] > time.time():
         return hit[1] or None
-    linked = ""
+    person = await plex_person_of(session)
+    linked = str(person["account_id"]) if person and person.get("account_id") else ""
+    if linked:
+        log.info("Silo %s shares per-user settings with Plex account %s", session.identity, linked)
+    if len(_link_cache) > 4096:
+        _link_cache.clear()
+    _link_cache[session.identity] = (time.time() + _LINK_TTL, linked)
+    return linked or None
+
+
+async def plex_person_of(session) -> Optional[dict]:
+    """The one Plex person (see _plex_people) a Silo account's primary profile belongs
+    to, by email, else username; None for other profiles and without a single match."""
     try:
         profiles = (await silo.get_json(session, "profiles")).get("items") or []
         primary = any(str(p.get("id")) == session.profile_id and p.get("is_primary") for p in profiles)
     except Exception:
         primary = False
-    if primary:
-        people = await _plex_people()
-        email = (session.email or "").strip().lower()
-        by_email = [p for p in people if email and (p.get("email") or "").strip().lower() == email]
-        name = (session.username or "").strip().lower()
-        by_name = [p for p in people if name and name in {(p.get("username") or "").lower(),
-                                                          (p.get("title") or "").lower()}]
-        match = by_email if len(by_email) == 1 else (by_name if len(by_name) == 1 else [])
-        if match and match[0].get("account_id"):
-            linked = str(match[0]["account_id"])
-            log.info("Silo %s shares per-user settings with Plex account %s", session.identity, linked)
-    if len(_link_cache) > 4096:
-        _link_cache.clear()
-    _link_cache[session.identity] = (time.time() + _LINK_TTL, linked)
-    return linked or None
+    if not primary:
+        return None
+    people = await _plex_people()
+    email = (session.email or "").strip().lower()
+    by_email = [p for p in people if email and (p.get("email") or "").strip().lower() == email]
+    name = (session.username or "").strip().lower()
+    by_name = [p for p in people if name and name in {(p.get("username") or "").lower(),
+                                                      (p.get("title") or "").lower()}]
+    match = by_email if len(by_email) == 1 else (by_name if len(by_name) == 1 else [])
+    return match[0] if match else None
 
 
 async def require_plex_account(request: Request) -> str:

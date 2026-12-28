@@ -409,6 +409,8 @@ async def silo_login(body: LoginBody):
     from . import holyarrs_people
     if holyarrs_people.enabled():
         asyncio.create_task(holyarrs_people.sign_in_silo(s.user_id, body.username, body.password, s.email))
+    from . import silo_prefs_copy
+    silo_prefs_copy.after_sign_in(s)
     info = await server_info()
     return {
         "token": token,
