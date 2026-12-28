@@ -317,3 +317,38 @@ async def test_history_pages_on_and_leaves_out_manual_marks():
     out = await gw.watch_history(s, 10, None)
     assert [m["ratingKey"] for m in out] == ["movie-tmdb-1", "movie-tmdb-2"]
     assert route.calls[1].request.url.params["cursor"] == "c2"
+
+
+@respx.mock
+async def test_history_leaves_out_plays_that_skipped_to_the_end():
+    """A Silo play counts only when at least half the runtime played: a quick test that
+    seeked to the end is "completed" with seconds played."""
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-1").mock(return_value=httpx.Response(200, json=MOVIE))
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-2").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-2")))
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-3").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-3")))
+    respx.get(f"{SILO}/catalog/items/movie-tmdb-4").mock(return_value=httpx.Response(200, json=dict(MOVIE, content_id="movie-tmdb-4")))
+
+    def admin_history(request):
+        item = request.url.params.get("media_item_id")
+        if item == "movie-tmdb-3":  # the own-history play below: 65 s of 2498 s
+            return httpx.Response(200, json={"items": [{"media_item_id": item, "ended_at": "2026-12-26T12:25:21Z",
+                                                        "played_seconds": 64.7, "duration_seconds": 2498}]})
+        if item == "movie-tmdb-4":
+            return httpx.Response(200, json={"items": []})  # no admin record: counts
+        return httpx.Response(200, json={"items": [
+            {"media_item_id": "movie-tmdb-1", "profile_id": "p2", "profile_name": "Kid",
+             "ended_at": "2026-12-27T10:00:00Z", "played_seconds": 11.8, "duration_seconds": 2660},
+            {"media_item_id": "movie-tmdb-2", "profile_id": "p2", "profile_name": "Kid",
+             "ended_at": "2026-12-26T10:00:00Z", "played_seconds": 2500, "duration_seconds": 2660}]})
+    respx.get(f"{SILO}/admin/playback-history").mock(side_effect=admin_history)
+    respx.get(f"{SILO}/history").mock(return_value=httpx.Response(200, json={"items": [
+        {"content_id": "movie-tmdb-3", "watch": {"media_item_id": "movie-tmdb-3", "source": "playback",
+                                                 "watched_at": "2026-12-26T12:25:20Z", "completed": True}},
+        {"content_id": "movie-tmdb-4", "watch": {"media_item_id": "movie-tmdb-4", "source": "playback",
+                                                 "watched_at": "2026-12-25T12:00:00Z", "completed": True}}]}))
+    s = await silo.session_for(TOKEN)
+    out = await gw.watch_history(s, 10, None)
+    assert [m["ratingKey"] for m in out] == ["movie-tmdb-2", "movie-tmdb-4"]
+    assert gw.watched_enough({"played_seconds": None, "duration_seconds": 100})
+    assert gw.watched_enough({"played_seconds": 50, "duration_seconds": 100})
+    assert not gw.watched_enough({"played_seconds": 49, "duration_seconds": 100})

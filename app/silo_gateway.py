@@ -508,10 +508,12 @@ async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -
     (imported plays included, manual watched marks left out) is merged in.
     ``accountID`` is the Silo profile id (see ``accounts``)."""
     entries: list[tuple[str, str, str]] = []  # (watched_at, media_item_id, profile_id)
+    admin = False
     try:
         data = await silo.get_json(s, "admin/playback-history", {"completed": "true", "limit": min(n, 200)})
+        admin = True
         entries += [(r.get("ended_at") or "", str(r.get("media_item_id")), str(r.get("profile_id")))
-                    for r in data.get("items") or []]
+                    for r in data.get("items") or [] if watched_enough(r)]
         _profile_names.update({str(r.get("profile_id")): r.get("profile_name") or r.get("username")
                                for r in data.get("items") or []})
     except HTTPException as e:
@@ -528,6 +530,9 @@ async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -
         for card in own.get("items") or []:
             w = card.get("watch") or {}
             if w.get("source") == "manual" or not w.get("completed", True):
+                continue
+            if admin and w.get("source") == "playback" and not await _own_play_counts(
+                    s, str(w.get("media_item_id") or card.get("content_id")), w.get("watched_at")):
                 continue
             entries.append((w.get("watched_at") or "", str(w.get("media_item_id") or card.get("content_id")),
                             s.profile_id))
@@ -558,6 +563,33 @@ async def watch_history(s: silo.SiloSession, n: int, plex_type: Optional[str]) -
 
 _profile_names: dict[str, str] = {}
 HISTORY_PAGES = 12
+
+
+def watched_enough(play: dict) -> bool:
+    """A Silo play counts as watched only when at least half the runtime actually
+    played. A play that seeked to the end (a quick test) reaches "completed" with a
+    few seconds played; Plex would not list that as a view either."""
+    played, duration = play.get("played_seconds"), play.get("duration_seconds")
+    if played is None or not duration:
+        return True
+    return float(played) >= 0.5 * float(duration)
+
+
+async def _own_play_counts(s: silo.SiloSession, media_item_id: str, watched_at: Optional[str]) -> bool:
+    """For a Silo play in the profile's own history (which carries no played time),
+    the admin record of that play decides (watched_enough). Unknown counts."""
+    try:
+        data = await silo.get_json(s, "admin/playback-history", {
+            "completed": "true", "media_item_id": media_item_id, "profile_id": s.profile_id, "limit": 20})
+    except HTTPException:
+        return True
+    when = sm.epoch(watched_at)
+    best = None
+    for r in data.get("items") or []:
+        ended = sm.epoch(r.get("ended_at"))
+        if when and ended and abs(ended - when) <= 300 and (best is None or abs(ended - when) < best[0]):
+            best = (abs(ended - when), r)
+    return watched_enough(best[1]) if best else True
 
 
 async def accounts(s: silo.SiloSession) -> list:

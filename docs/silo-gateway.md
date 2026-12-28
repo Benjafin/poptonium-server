@@ -112,7 +112,8 @@ after 5 idle minutes.
     the household for its manager).
   - Recently watched: real plays only, like Plex. For an admin, plays finished on Silo by
     everyone, merged with the profile's own history (imported plays included); otherwise
-    the profile's own. "Mark as watched" entries are left out.
+    the profile's own. "Mark as watched" entries are left out, and so are Silo plays where
+    less than half the runtime actually played (seeking to the end is not a view).
   - Silo's "added" dates are when Silo scanned the files, so "added in the last N days"
     matches everything right after an import.
 - Per-user settings (per-series subtitle prefs): a Silo account's primary profile shares the
