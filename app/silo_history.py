@@ -29,10 +29,11 @@ from urllib.parse import quote
 from . import silo
 from . import silo_map as sm
 from .config import log, settings
-from .db import meta_get, meta_set
+from .db import get_db, meta_get, meta_set
 from .http_client import http_client
 
 META_KEY = "silo_shared_history"
+SERIES_KEY = "silo_series_of_plex"  # Plex show ratingKey -> Silo series id
 REFRESH_MINUTES = 12
 MAX_ROWS = 400        # saved plays; the oldest drop out as new ones arrive
 PLEX_PLAYS = 400      # Plex history rows read per refresh
@@ -220,6 +221,33 @@ def merge(previous: list, plex: Optional[list], silo_rows: Optional[list]) -> li
     return out[:MAX_ROWS]
 
 
+async def series_of_plex() -> dict[str, str]:
+    """Plex show ratingKey -> Silo series id, for shows with a subtitle preference."""
+    raw = await meta_get(SERIES_KEY)
+    return json.loads(raw) if raw else {}
+
+
+async def _map_preferred_series(index: dict[str, str]) -> None:
+    """Find the Silo series of every Plex show someone set a subtitle preference for, so
+    the preference counts on Silo too. Known ones stay when Plex can't be read."""
+    from .plex import plex_configured
+    db = await get_db()
+    try:
+        rows = await (await db.execute("SELECT DISTINCT series_key FROM subtitle_prefs")).fetchall()
+    finally:
+        await db.close()
+    known = await series_of_plex()
+    out = dict(known)
+    for plex_rk in [r["series_key"] for r in rows if str(r["series_key"]).isdigit()]:
+        guids = await _guids_of(plex_rk) if plex_configured() else None
+        if guids is not None:
+            found = _silo_title("show", guids, index)
+            if found:
+                out[plex_rk] = found
+    if out != known:
+        await meta_set(SERIES_KEY, json.dumps(out))
+
+
 _lock = asyncio.Lock()
 
 
@@ -237,6 +265,10 @@ async def refresh() -> int:
         except Exception as e:
             log.warning("Silo shared history: catalog unavailable (%s); keeping saved rows", e)
             return len(previous)
+        try:
+            await _map_preferred_series(index)
+        except Exception as e:
+            log.warning("Silo: mapping per-series subtitle preferences failed: %s", e)
         try:
             plex = await _plex_rows(index, previous)
         except Exception as e:

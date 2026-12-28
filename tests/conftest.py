@@ -51,12 +51,13 @@ def _reset_caches():
     silo._session_cache.clear()
     silo._server_cache.update(expiry=0.0, info=None)
     silo_gateway._list_cache.clear()
+    silo_gateway._prefs_cache.clear()
     import sqlite3
     con = sqlite3.connect(os.environ["DB_PATH"])
     for table in ("silo_picks", "silo_play_queues", "silo_plays", "silo_ended"):
         con.execute(f"DROP TABLE IF EXISTS {table}")
     if con.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone():
-        con.execute("DELETE FROM meta WHERE key = 'silo_shared_history'")
+        con.execute("DELETE FROM meta WHERE key IN ('silo_shared_history', 'silo_series_of_plex', 'silo_automatic_offs_cleared')")
     con.commit()
     con.close()
     from app import silo_history, silo_map, silo_people, silo_playback

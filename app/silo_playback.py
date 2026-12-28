@@ -343,7 +343,7 @@ def _delivery(enabled: bool, containers, video, audio, plat: dict, embedded_text
 
 
 def start_body(request: Request, s: silo.SiloSession, installation_id: str, version: dict,
-               pick: dict, platform: str, derive: bool = False) -> dict:
+               pick: dict, platform: str, derive: bool = False, prefs: Optional[dict] = None) -> dict:
     q = request.query_params
     caps, plat = client_capabilities(request, derive)
     video, audio = caps.get("codecs_video") or [], caps.get("codecs_audio") or []
@@ -413,6 +413,9 @@ def start_body(request: Request, s: silo.SiloSession, installation_id: str, vers
     if q.get("subtitleStreamID"):
         d = sm.decode_stream_id(q["subtitleStreamID"])
         sub = d[2] if d and d[1] == "subtitle" else -1
+    elif "subtitle" not in pick and q.get("subtitles") == "burn":
+        # Nothing chosen: burn in what the metadata showed as selected.
+        sub = sm.default_subtitle(version, sm.audio_index(version, audio_pick), prefs)
     if sub is not None and sub >= 0 and (q.get("subtitles") or "auto") != "none":
         body["subtitle_track_index"] = int(sub)
     return body
@@ -486,7 +489,8 @@ def plex_decision(item_meta: dict, media_index: int, decision: dict) -> dict:
                     st["codec"], st["channels"] = recipe["audio_codec"], recipe.get("audio_channels") or st.get("channels")
         elif st.get("streamType") == 3:
             is_sel = d is not None and selected_sub.get("index") is not None and d[2] == selected_sub["index"]
-            st["selected"] = is_sel
+            if selected_sub.get("index") is not None:
+                st["selected"] = is_sel  # otherwise the client draws the selected one itself
             if is_sel:
                 st["decision"] = "burn" if burn else "copy"
     if direct:
@@ -572,9 +576,10 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
     version = versions[min(max(mi, 0), len(versions) - 1)]
     platform = platform or _platform(request)
     inst, choice = await silo.installation_id(s), await gw.pick(s, version["file_id"])
+    prefs = await gw.prefs_for(s)
 
     def body_for(derive: bool) -> dict:
-        body = start_body(request, s, inst, version, choice, platform, derive)
+        body = start_body(request, s, inst, version, choice, platform, derive, prefs)
         if deliveries_only:
             d = body["client_playback_context"]["deliveries"]
             body["client_playback_context"]["deliveries"] = {deliveries_only: dict(d[deliveries_only], enabled=True)}
@@ -582,7 +587,7 @@ async def _start(request: Request, s: silo.SiloSession, platform: Optional[str] 
     decision = await _silo_start(request, s, body_for)
     play = Play(key, s, silo.token_from(request) or "", rk, version["file_id"], decision, digest)
     play.psid = psid
-    meta = sm.metadata(item, detail=True, picks=await gw.picks_for(s))
+    meta = sm.metadata(item, detail=True, picks=await gw.picks_for(s), prefs=prefs)
     gw.remember_files([meta])
     play.plex_decision = plex_decision(meta, mi, decision)
     await gw.save_folds()

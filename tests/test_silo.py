@@ -307,7 +307,7 @@ async def test_subtitle_prefs_keyed_per_silo_profile():
         await ac.put("/subtitle-prefs", json={"series_key": "series-tvdb-1", "language": "nl"}, headers=auth())
         mine = await ac.get("/subtitle-prefs", headers=auth())
         theirs = await ac.get("/subtitle-prefs", headers=auth("psg_other"))
-    assert mine.json() == {"prefs": {"series-tvdb-1": "nl"}}
+    assert mine.json() == {"prefs": {"series-tvdb-1": "nld"}}  # as the streams say it
     assert theirs.json() == {"prefs": {}}
 
 
@@ -410,7 +410,7 @@ async def test_linked_silo_and_plex_share_subtitle_prefs():
     async with client_for(subtitle_prefs.router) as ac:
         await ac.put("/subtitle-prefs", json={"series_key": "rk-1", "language": "nl"}, headers=auth("ann-plex"))
         silo_side = await ac.get("/subtitle-prefs", headers=auth())
-    assert silo_side.json() == {"prefs": {"rk-1": "nl"}}
+    assert silo_side.json() == {"prefs": {"rk-1": "nld"}}
 
 
 @respx.mock

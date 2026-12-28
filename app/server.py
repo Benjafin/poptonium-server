@@ -172,6 +172,7 @@ async def startup():
     scheduler_mod.scheduler.add_job(refresh_popular_items, "cron", hour=3, minute=0,
                                     id="popular_refresh", name="Popular items refresh")
     if silo.configured():
+        await silo_gateway.forget_automatic_offs()
         # Stop Silo playback sessions nobody uses any more (Silo limits transcodes).
         scheduler_mod.scheduler.add_job(silo_playback.reap_idle, "interval", seconds=60,
                                         id="silo_reaper", name="Silo idle playback cleanup")

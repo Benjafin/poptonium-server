@@ -58,6 +58,35 @@ Silo tokens pass every gated backend endpoint; per-user stores key them as
   into 31 bits and kept in a lookup table.
 - `playQueueID`, `playQueueItemID` and search tag ids are small integers.
 
+## Audio and subtitle defaults
+
+The apps and the receiver start from the streams the server marks `selected`, so the gateway
+applies the profile's preferences as Plex does. The same choice is in item metadata, play
+queues and the decision:
+
+1. The viewer's own choice for that file (`PUT /library/parts/{id}`), "off" included.
+2. Otherwise audio is Silo's pick for the profile's audio language, and the subtitle follows
+   the profile's subtitle language and mode:
+
+| Silo `subtitle_mode` | Plex | Subtitle |
+|---|---|---|
+| `always` | Always enabled | the first track in the language |
+| `auto` (or unset) | Shown with foreign audio | the same when the audio is in another language, otherwise only a forced track |
+| `off` | Manually selected | none |
+
+Ordinary tracks go before SDH and those before forced ones, tracks in the file before sidecar
+files. Without a subtitle language nothing is selected. Silo has no counterpart for Plex's
+"prefer SDH" and "prefer forced".
+
+- Tracks are listed in Plex's order and with its language codes (`nld`, `zho`), because the
+  apps compare those exactly. `/silo/account/profile` answers two-letter codes, like plex.tv.
+- **Per-series subtitle preferences** set on Plex count on Silo too: the background job of
+  Recently Watched finds the Silo series of each show, so this needs `SILO_ADMIN_API_KEY`.
+  When a series has one from both sides, the newest wins.
+- Before this, nothing was selected and the apps saved that as "off" for every episode they
+  cast. Those saved "off" choices are dropped once, at the first start; an "off" someone chose
+  for a single file goes with them.
+
 ## People photos
 
 The apps load cast and crew photos with a plain GET on the `thumb` they get, as they do with

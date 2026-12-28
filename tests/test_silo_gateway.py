@@ -161,7 +161,7 @@ def test_series_season_episode_shapes():
 
 def test_language_and_misc_helpers():
     assert sm.lang_fields("en-US") == {"language": "English", "languageCode": "eng", "languageTag": "en-US"}
-    assert sm.lang_fields("nld")["languageCode"] == "dut"
+    assert sm.lang_fields("dut")["languageCode"] == "nld"  # the form Plex uses
     assert sm.lang_fields("und") == {} and sm.lang_fields(None) == {}
     assert sm.lang_fields("xx")["languageCode"] == "xx"
     assert sm.to_iso1("eng") == "en" and sm.to_iso1("dut") == "nl" and sm.to_iso1(None) is None
@@ -552,7 +552,7 @@ async def test_account_profile_get_and_put():
         js = await ac.put("/silo/account/profile", json={"autoSelectSubtitle": 2}, headers=auth())
         bad = await ac.put("/silo/account/profile", content="{oops", headers=dict(auth(), **{"content-type": "application/json"}))
         q = await ac.put("/silo/account/profile", params={"autoSelectSubtitle": "x"}, headers=auth())
-    assert g.json() == {"defaultSubtitleLanguage": "dut", "autoSelectSubtitle": 2, "defaultAudioLanguage": "eng"}
+    assert g.json() == {"defaultSubtitleLanguage": "nl", "autoSelectSubtitle": 2, "defaultAudioLanguage": "en"}
     assert json.loads(patch.calls[0].request.content) == {"subtitle_language": "en", "subtitle_mode": "off"}
     assert json.loads(patch.calls[1].request.content) == {"subtitle_mode": "always"}
     assert form.status_code == js.status_code == bad.status_code == q.status_code == 200

@@ -156,27 +156,26 @@ def _resolution(res: Optional[str]) -> Optional[str]:
 # ISO 639-1 -> (ISO 639-2/B, English name). Plex sends the 3-letter code as
 # languageCode and the 2-letter one as languageTag.
 LANGS = {
-    "en": ("eng", "English"), "nl": ("dut", "Dutch"), "de": ("ger", "German"),
-    "fr": ("fre", "French"), "es": ("spa", "Spanish"), "it": ("ita", "Italian"),
+    "en": ("eng", "English"), "nl": ("nld", "Dutch"), "de": ("deu", "German"),
+    "fr": ("fra", "French"), "es": ("spa", "Spanish"), "it": ("ita", "Italian"),
     "pt": ("por", "Portuguese"), "sv": ("swe", "Swedish"), "da": ("dan", "Danish"),
     "no": ("nor", "Norwegian"), "nb": ("nob", "Norwegian Bokmal"), "nn": ("nno", "Norwegian Nynorsk"),
-    "fi": ("fin", "Finnish"), "is": ("ice", "Icelandic"), "pl": ("pol", "Polish"),
-    "cs": ("cze", "Czech"), "sk": ("slo", "Slovak"), "hu": ("hun", "Hungarian"),
-    "ro": ("rum", "Romanian"), "bg": ("bul", "Bulgarian"), "el": ("gre", "Greek"),
+    "fi": ("fin", "Finnish"), "is": ("isl", "Icelandic"), "pl": ("pol", "Polish"),
+    "cs": ("ces", "Czech"), "sk": ("slk", "Slovak"), "hu": ("hun", "Hungarian"),
+    "ro": ("ron", "Romanian"), "bg": ("bul", "Bulgarian"), "el": ("ell", "Greek"),
     "tr": ("tur", "Turkish"), "ru": ("rus", "Russian"), "uk": ("ukr", "Ukrainian"),
     "hr": ("hrv", "Croatian"), "sr": ("srp", "Serbian"), "sl": ("slv", "Slovenian"),
     "et": ("est", "Estonian"), "lv": ("lav", "Latvian"), "lt": ("lit", "Lithuanian"),
-    "ar": ("ara", "Arabic"), "he": ("heb", "Hebrew"), "fa": ("per", "Persian"),
+    "ar": ("ara", "Arabic"), "he": ("heb", "Hebrew"), "fa": ("fas", "Persian"),
     "hi": ("hin", "Hindi"), "ta": ("tam", "Tamil"), "te": ("tel", "Telugu"),
     "th": ("tha", "Thai"), "vi": ("vie", "Vietnamese"), "id": ("ind", "Indonesian"),
-    "ms": ("may", "Malay"), "zh": ("chi", "Chinese"), "ja": ("jpn", "Japanese"),
-    "ko": ("kor", "Korean"), "ca": ("cat", "Catalan"), "eu": ("baq", "Basque"),
+    "ms": ("msa", "Malay"), "zh": ("zho", "Chinese"), "ja": ("jpn", "Japanese"),
+    "ko": ("kor", "Korean"), "ca": ("cat", "Catalan"), "eu": ("eus", "Basque"),
     "gl": ("glg", "Galician"), "fil": ("fil", "Filipino"),
 }
 _LANG3 = {v[0]: k for k, v in LANGS.items()}
-_LANG3.update({"eng": "en", "nld": "nl", "deu": "de", "fra": "fr", "ces": "cs",
-               "slk": "sk", "ron": "ro", "ell": "el", "zho": "zh", "isl": "is",
-               "msa": "ms", "fas": "fa", "eus": "eu"})
+_LANG3.update({"dut": "nl", "ger": "de", "fre": "fr", "cze": "cs", "slo": "sk", "rum": "ro",
+               "gre": "el", "chi": "zh", "ice": "is", "may": "ms", "per": "fa", "baq": "eu"})
 
 
 def lang_fields(code: Optional[str]) -> dict:
@@ -196,6 +195,13 @@ def to_iso1(code: Optional[str]) -> Optional[str]:
         return None
     primary = code.split("-")[0].lower()
     return _LANG3.get(primary, primary)
+
+
+def plex_lang(code: Optional[str]) -> Optional[str]:
+    """A stored language preference in the form streams carry (dut or nl -> nld);
+    anything that is no known code is kept as it is."""
+    iso1 = to_iso1(code)
+    return LANGS[iso1][0] if iso1 in LANGS else code
 
 
 _SUB_CODEC = {"subrip": "srt", "webvtt": "vtt", "hdmv_pgs_subtitle": "pgs",
@@ -222,12 +228,49 @@ def _audio_title(t: dict) -> str:
     return " ".join(parts)
 
 
+def audio_index(version: dict, pick: Optional[int] = None) -> int:
+    """The audio ordinal that plays: the viewer's pick, else Silo's choice for their
+    profile, else the file's default."""
+    audio = version.get("audio_tracks") or []
+    eff = pick if pick is not None else version.get("effective_audio_track_index")
+    if eff is None or not (0 <= eff < len(audio)):
+        eff = next((i for i, t in enumerate(audio) if t.get("default")), 0)
+    return eff
+
+
+def in_file_order(version: dict) -> list[dict]:
+    """Subtitle tracks as Plex lists them: those in the file first, then sidecar files."""
+    return sorted(subtitle_ordering(version), key=lambda t: bool(t.get("external")))
+
+
+def default_subtitle(version: dict, audio: int, prefs: Optional[dict]) -> int:
+    """The subtitle ordinal Plex would select by itself for these profile preferences,
+    or -2 for none. Plex picks the first track in the preferred language, ordinary ones
+    before SDH and both before forced ("always"); with "foreign audio" it does so when
+    the audio is in another language, and otherwise only shows a forced track."""
+    mode = (prefs or {}).get("mode") or "auto"
+    lang = to_iso1((prefs or {}).get("language"))
+    if not lang or mode == "off":
+        return -2
+    tracks = [t for t in in_file_order(version) if to_iso1(t.get("language")) == lang]
+    if mode == "default":
+        tracks = [t for t in tracks if t.get("default")]
+    elif mode != "always":
+        spoken = version.get("audio_tracks") or []
+        same = audio < len(spoken) and to_iso1(spoken[audio].get("language")) == lang
+        if same or mode in ("forced", "forced_only"):
+            tracks = [t for t in tracks if t.get("forced")]
+    best = min(tracks, key=lambda t: (bool(t.get("forced")), bool(t.get("hearing_impaired"))), default=None)
+    return best["ordinal"] if best else -2
+
+
 def streams_for(version: dict, audio_pick: Optional[int] = None,
-                subtitle_pick: Optional[int] = -2) -> list[dict]:
+                subtitle_pick: Optional[int] = -2, prefs: Optional[dict] = None) -> list[dict]:
     """Plex Stream list for one Silo version.
 
     ``audio_pick``: audio ordinal the viewer chose (None = Silo's effective track).
-    ``subtitle_pick``: combined ordinal, -1 = off, -2 = no choice (nothing selected).
+    ``subtitle_pick``: combined ordinal, -1 = off, -2 = no choice: ``prefs`` (the
+    profile's subtitle language and mode) decide, as Plex does.
     """
     fid = version.get("file_id")
     out = []
@@ -250,9 +293,9 @@ def streams_for(version: dict, audio_pick: Optional[int] = None,
                 s["DOVIProfile"] = v.get("dv_profile")
         out.append({k: val for k, val in s.items() if val is not None})
     audio = version.get("audio_tracks") or []
-    eff = audio_pick if audio_pick is not None else version.get("effective_audio_track_index")
-    if eff is None or not (0 <= eff < len(audio)):
-        eff = next((i for i, t in enumerate(audio) if t.get("default")), 0)
+    eff = audio_index(version, audio_pick)
+    if subtitle_pick == -2:
+        subtitle_pick = default_subtitle(version, eff, prefs)
     for i, t in enumerate(audio):
         s = {
             "id": stream_id(fid, "audio", i), "streamType": 2, "index": i,
@@ -264,7 +307,7 @@ def streams_for(version: dict, audio_pick: Optional[int] = None,
             **lang_fields(t.get("language")),
         }
         out.append({k: val for k, val in s.items() if val is not None})
-    for t in subtitle_ordering(version):
+    for t in in_file_order(version):
         codec = _SUB_CODEC.get(t.get("codec") or "", t.get("codec"))
         lang = lang_fields(t.get("language"))
         label = lang.get("language") or "Unknown"
@@ -306,7 +349,7 @@ def _chroma(pix: Optional[str]) -> Optional[str]:
     return None
 
 
-def media_for(version: dict, audio_pick=None, subtitle_pick=-2, selected=False) -> dict:
+def media_for(version: dict, audio_pick=None, subtitle_pick=-2, selected=False, prefs=None) -> dict:
     fid = version.get("file_id")
     vt = (version.get("video_tracks") or [{}])[0]
     at = version.get("audio_tracks") or []
@@ -316,7 +359,7 @@ def media_for(version: dict, audio_pick=None, subtitle_pick=-2, selected=False) 
         "id": int(fid), "key": f"/library/parts/{fid}/file.{container or 'mkv'}",
         "duration": duration, "container": container, "size": version.get("file_size"),
         "file": version.get("file_name"),
-        "Stream": streams_for(version, audio_pick, subtitle_pick),
+        "Stream": streams_for(version, audio_pick, subtitle_pick, prefs),
     }
     m = {
         "id": int(fid), "duration": duration, "bitrate": version.get("bitrate"),
@@ -354,12 +397,13 @@ def guids(item: dict) -> list[dict]:
 
 def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = None,
              season_key: Optional[str] = None, series: Optional[dict] = None,
-             picks: Optional[dict] = None) -> dict:
+             picks: Optional[dict] = None, prefs: Optional[dict] = None) -> dict:
     """One Silo catalog item (card or detail) as a Plex Metadata object.
 
     ``season_key``/``series`` fill an episode's parent fields when the caller
     knows them (episode listings carry no parent ids). ``picks`` is the viewer's
-    remembered stream choice per file id: ``{file_id: (audio, subtitle)}``."""
+    remembered stream choice per file id: ``{file_id: (audio, subtitle)}``; ``prefs``
+    their subtitle preferences, for files without a choice."""
     stype = item.get("type") or ("episode" if item.get("episode_number") is not None else "movie")
     ptype = PLEX_TYPE.get(stype, stype)
     cid = str(item.get("content_id"))
@@ -475,7 +519,7 @@ def metadata(item: dict, *, detail: bool = False, library_id: Optional[str] = No
         m["Media"] = []
         for i, v in enumerate(versions):
             a, s = picks.get(str(v.get("file_id")), (None, -2))
-            m["Media"].append(media_for(v, a, s, selected=(i == 0)))
+            m["Media"].append(media_for(v, a, s, selected=(i == 0), prefs=prefs))
     elif item.get("files") and ptype in ("movie", "episode"):
         # Episode listings carry a file summary without tracks.
         m["Media"] = [_media_from_file(f) for f in item["files"]]

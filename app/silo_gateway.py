@@ -712,7 +712,8 @@ async def item_metadata(s: silo.SiloSession, rating_key: str, on_deck: bool = Fa
     season_key = None
     if item.get("type") == "episode" and item.get("series_id"):
         season_key = await season_key_for(s, item["series_id"], item.get("season_number"))
-    m = sm.metadata(item, detail=True, season_key=season_key, picks=await picks_for(s))
+    m = sm.metadata(item, detail=True, season_key=season_key, picks=await picks_for(s),
+                    prefs=await prefs_for(s))
     remember_files([m])
     if item.get("type") == "series":
         try:
@@ -1080,12 +1081,52 @@ async def _profile(s: silo.SiloSession) -> dict:
     raise HTTPException(404, "Profile not found")
 
 
+_prefs_cache: dict[str, tuple[float, dict]] = {}
+_PREFS_TTL = 60
+
+
+async def prefs_for(s: silo.SiloSession) -> dict:
+    """The profile's subtitle language and mode, cached briefly. The apps start from the
+    `selected` streams the server names, so the gateway applies these like Plex does."""
+    hit = _prefs_cache.get(s.identity)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    try:
+        p = await _profile(s)
+    except HTTPException as e:
+        if e.status_code == 401:
+            raise
+        return hit[1] if hit else {}
+    prefs = {"language": p.get("subtitle_language"), "mode": p.get("subtitle_mode")}
+    if len(_prefs_cache) > 4096:
+        _prefs_cache.clear()
+    _prefs_cache[s.identity] = (time.time() + _PREFS_TTL, prefs)
+    return prefs
+
+
+async def forget_automatic_offs() -> None:
+    """Once: drop the "subtitles off" choices kept per file. Before the gateway applied
+    the profile's preferences nothing was selected, and the apps wrote that back for
+    every cast episode, which would now hide the preferred subtitle."""
+    from .db import meta_get, meta_set
+    if await meta_get("silo_automatic_offs_cleared"):
+        return
+    db = await get_db()
+    try:
+        await ensure_state(db)
+        await db.execute("UPDATE silo_picks SET subtitle = NULL WHERE subtitle = -1")
+        await db.commit()
+    finally:
+        await db.close()
+    await meta_set("silo_automatic_offs_cleared", str(int(time.time())))
+
+
 def _profile_out(p: dict) -> dict:
-    lang = sm.lang_fields(p.get("subtitle_language"))
+    # Two-letter codes, as plex.tv answers; the apps' settings compare them as such.
     return {
-        "defaultSubtitleLanguage": lang.get("languageCode") or "",
+        "defaultSubtitleLanguage": sm.to_iso1(p.get("subtitle_language")) or "",
         "autoSelectSubtitle": _MODE_TO_AUTO.get(p.get("subtitle_mode") or "", 1),
-        "defaultAudioLanguage": sm.lang_fields(p.get("language")).get("languageCode") or "",
+        "defaultAudioLanguage": sm.to_iso1(p.get("language")) or "",
     }
 
 
@@ -1120,6 +1161,7 @@ async def account_profile_put(request: Request):
             pass
     if patch:
         await silo.call(s, "PATCH", f"profiles/{s.profile_id}", json_body=patch)
+        _prefs_cache.pop(s.identity, None)
     return _profile_out(await _profile(s))
 
 
